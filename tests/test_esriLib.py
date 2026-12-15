@@ -37,31 +37,47 @@ _mock_map = MagicMock()
 _mock_gv = types.ModuleType("geeViz.geeView")
 _mock_gv.Map = _mock_map
 
-# Remember whatever was there so teardown_module can put it back. The
-# stub used to be installed permanently, which is invisible when this
-# file runs alone but leaks into any suite sharing the process: running
-# ``pytest geeViz/tests geeViz/eeAuth/tests`` left the eeAuth tests
-# importing this MagicMock instead of the real module, and 6 of them
-# failed on ``geeViz.geeView has no attribute _set_ee_api_upstream``.
-_PREV_GEEVIEW = sys.modules.get("geeViz.geeView", None)
+# The stub is in place only while this file's tests run (setup_module to
+# teardown_module): esriLib imports geeViz.geeView inside its functions, so
+# they find it then. It used to be installed when pytest IMPORTED this file,
+# which is during collection, before any test of the run: every test that
+# ran earlier and imported geeViz.geeView got this stub instead ("module
+# 'geeViz.geeView' has no attribute 'mapper'" across the live viewer tests
+# in tests/delta, which sort first). Before that it was never removed, and
+# the eeAuth tests failed on "no attribute _set_ee_api_upstream".
+_PREV_GEEVIEW = None
 
-# Pre-install the stub before esriLib is imported
-sys.modules["geeViz.geeView"] = _mock_gv
+import geeViz.esriLib as el  # noqa: E402  (no module-level geeView import)
 
-import geeViz.esriLib as el  # noqa: E402  (after stubs are installed)
+
+_NO_ATTR = object()
+_PREV_ATTR = _NO_ATTR
+
+
+def setup_module(module):
+    # Both places ``import geeViz.geeView as gv`` can find the module: once a
+    # test earlier in the run has imported the real geeView, the package
+    # attribute ``geeViz.geeView`` is set, and that import reads it.
+    global _PREV_GEEVIEW, _PREV_ATTR
+    import geeViz
+    _PREV_GEEVIEW = sys.modules.get("geeViz.geeView", None)
+    _PREV_ATTR = getattr(geeViz, "geeView", _NO_ATTR)
+    sys.modules["geeViz.geeView"] = _mock_gv
+    geeViz.geeView = _mock_gv
 
 
 def teardown_module(module):
-    """Undo the module-level ``sys.modules`` stub.
-
-    ``esriLib`` keeps its own reference to the stub from import time, so
-    the tests above are unaffected; this only stops the stub leaking to
-    whatever imports ``geeViz.geeView`` next.
-    """
+    """Undo the stub, so it never reaches whatever imports
+    ``geeViz.geeView`` next."""
+    import geeViz
     if _PREV_GEEVIEW is not None:
         sys.modules["geeViz.geeView"] = _PREV_GEEVIEW
     else:
         sys.modules.pop("geeViz.geeView", None)
+    if _PREV_ATTR is not _NO_ATTR:
+        geeViz.geeView = _PREV_ATTR
+    elif getattr(geeViz, "geeView", None) is _mock_gv:
+        del geeViz.geeView
 
 
 # ---------------------------------------------------------------------------
@@ -349,19 +365,19 @@ class TestDetectServiceType(unittest.TestCase):
     def test_unknown_returns_unknown_without_metadata(self):
         # When URL has no recognizable segment AND metadata fetch fails, should
         # return "Unknown" without raising
-        with patch("georest.restesri.portal.getServiceMetadata", side_effect=Exception("no network")):
+        with patch("georest.esri.portal.getServiceMetadata", side_effect=Exception("no network")):
             result = el._detect_service_type("https://example.com/some/other/endpoint")
         self.assertEqual(result, "Unknown")
 
     def test_fields_key_in_meta_implies_featureserver(self):
         meta = {"fields": [{"name": "OBJECTID"}]}
-        with patch("georest.restesri.portal.getServiceMetadata", return_value=meta):
+        with patch("georest.esri.portal.getServiceMetadata", return_value=meta):
             result = el._detect_service_type("https://example.com/other")
         self.assertEqual(result, "FeatureServer")
 
     def test_bandcount_in_meta_implies_imageserver(self):
         meta = {"bandCount": 4, "pixelType": "U8"}
-        with patch("georest.restesri.portal.getServiceMetadata", return_value=meta):
+        with patch("georest.esri.portal.getServiceMetadata", return_value=meta):
             result = el._detect_service_type("https://example.com/other")
         self.assertEqual(result, "ImageServer")
 

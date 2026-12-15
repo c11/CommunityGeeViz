@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 import os
 from typing import Callable, Optional
@@ -93,6 +94,53 @@ _STRIPPED_HEADERS = frozenset({
     "x-goog-user-project",
 })
 
+
+
+def no_store_static_files_class():
+    """StaticFiles that refuses to be cached (fastapi is imported lazily).
+
+    ``Map.view()`` REWRITES ``runGeeViz.js`` in place on every call, so the
+    URL never changes while the content does. Starlette's StaticFiles sends
+    ``last-modified`` and ``etag`` but no ``Cache-Control``, and with no
+    explicit directive a browser is free to serve a heuristically-fresh copy
+    without revalidating -- which shows the PREVIOUS map (or an old viewer
+    script), with no error and nothing in the console.
+
+    geeViz's own request handler already forces no-store for exactly this
+    reason (see ``geeView._GeeVizRequestHandler``). Both ways of running the
+    proxy mount ``/geeView`` with this class: ``create_app`` here and
+    ``python -m geeViz.eeAuth`` (``__main__.py``), which once used plain
+    StaticFiles and so served the viewer cacheable.
+    """
+    from fastapi.staticfiles import StaticFiles
+
+    class NoStoreStaticFiles(StaticFiles):
+        async def get_response(self, path, scope):
+            resp = await super().get_response(path, scope)
+            resp.headers["Cache-Control"] = "no-store, must-revalidate"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+            return resp
+
+    return NoStoreStaticFiles
+
+
+def mount_geeview(app):
+    """Serve the geeViz viewer (``<package>/geeView``) at ``/geeView``, never
+    cacheable. Every way of running the proxy mounts it through here."""
+    import os as _os
+
+    pkg_dir = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    geeview_dir = _os.path.join(pkg_dir, "geeView")
+    # the Delta skin's viewer is geoView, from the installed georest
+    try:
+        from georest.view import STATIC_DIR as _geoview_dir
+        app.mount("/geoview", no_store_static_files_class()(directory=_geoview_dir, html=True), name="geoview-static")
+    except ImportError:
+        pass
+    if _os.path.isdir(geeview_dir):
+        app.mount("/geeView", no_store_static_files_class()(directory=geeview_dir, html=True), name="geeview-static")
+    return app
 
 def _default_tenant_resolver(
     request: Request, tenant_header: str
@@ -240,6 +288,51 @@ def _default_workload_tag_builder(
         if tenant:
             parts_list.append(tenant)
         return build_workload_tag(*parts_list)
+
+
+def _is_operation_call(path: str) -> bool:
+    """A call on a long-running operation (``.../operations/<id>`` or
+    ``...:cancel``), which takes no workload tag."""
+    return "/operations/" in "/" + (path or "").lstrip("/")
+
+
+def _body_workload_tag(body: bytes) -> str:
+    """The ``workloadTag`` a JSON request body carries, or ``""``."""
+    if not body or b'"workloadTag"' not in body:
+        return ""
+    try:
+        obj = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    tag = obj.get("workloadTag") if isinstance(obj, dict) else None
+    return tag.strip() if isinstance(tag, str) else ""
+
+
+def _with_body_workload_tag(request: Request, body: bytes) -> Request:
+    """The request as tag builders should see it: with a tag the client
+    put in the body moved into its query.
+
+    The Earth Engine SDK sends the workload tag in the query for some
+    calls (``getMapId``, so every tile URL) and in the JSON body for the
+    rest: ``value:compute`` (getInfo), ``image:computePixels``, and every
+    export. Builders only read the query, so a body-carried tag never
+    counted as the client's: the proxy minted its own in its place, and
+    an export's usage reached Cloud Monitoring under a tag nobody had
+    registered. With the tag visible here, a builder treats it exactly as
+    it treats a tile URL's, with the same rules about when it wins.
+
+    The query's own tag, when there is one, is left as it is."""
+    if request.query_params.get("workloadTag"):
+        return request
+    tag = _body_workload_tag(body)
+    if not tag:
+        return request
+    scope = dict(request.scope)
+    qs = request.url.query or ""
+    scope["query_string"] = (
+        (qs + "&" if qs else "") + urlencode([("workloadTag", tag)])
+    ).encode("latin-1")
+    return Request(scope)
 
 
 def _rewrite_query_with_workload_tag(
@@ -629,6 +722,9 @@ ee.initialize(authProxyAPIURL, null, onReady, onError);</pre>
           - ``tenants``                — list of tenant names currently
                                          registered (mainly for human
                                          debugging via curl)
+          - ``features``               — routes this proxy serves
+                                         (``eeCreds.PROXY_FEATURES``); a
+                                         client replaces a proxy missing one
           - ``pid``                    — process id of the proxy
           - ``started_at``             — ISO timestamp of process start
         """
@@ -649,14 +745,64 @@ ee.initialize(authProxyAPIURL, null, onReady, onError);</pre>
             names = []
         names.sort()
         fp = hashlib.sha256(",".join(names).encode("utf-8")).hexdigest()[:16]
+        from .eeCreds import PROXY_FEATURES
         return {
             "ok": True,
             "version": _ver,
+            "features": list(PROXY_FEATURES),
             "tenant_fingerprint": fp,
             "tenants": names,
             "pid": os.getpid(),
             "started_at": _PROCESS_STARTED_AT,
         }
+
+    # Vector file conversion for the viewer's Upload (see
+    # ``vector_convert``). Registered before the catch-all so it is never
+    # forwarded to Earth Engine, and on both spellings the viewer can use:
+    # ``authProxyAPIURL`` carries a ``/t/<tenant>`` prefix. The tenant is
+    # irrelevant here (no token is minted), and no CORS headers are added,
+    # same as every other route on this router.
+    @router.api_route(
+        "/convert/vector",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+        include_in_schema=False,
+    )
+    @router.api_route(
+        "/t/{tenant}/convert/vector",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+        include_in_schema=False,
+    )
+    async def convert_vector(request: Request) -> Response:
+        """POST one vector file as multipart/form-data; get GeoJSON in
+        EPSG:4326, or ``{error, hint}`` JSON with a 4xx/5xx status."""
+        from . import vector_convert as vc
+
+        if request.method != "POST":
+            return Response(
+                content=json.dumps({"error": "Method not allowed", "hint": "POST the file."}),
+                status_code=405, media_type="application/json",
+                headers={"Allow": "POST"},
+            )
+        headers = dict(request.headers)
+        rejected = vc.request_rejection(headers)
+        if rejected:
+            status, body = rejected
+            return Response(content=body, status_code=status, media_type="application/json")
+        limit = vc.max_body_bytes()
+        chunks, total = [], 0
+        try:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > limit:
+                    break
+                chunks.append(chunk)
+        except ClientDisconnect:
+            return Response(status_code=499)
+        if total > limit:
+            status, body = vc.oversize_reply()
+        else:
+            status, body = await asyncio.to_thread(vc.handle_upload, headers, b"".join(chunks))
+        return Response(content=body, status_code=status, media_type="application/json")
 
     @router.api_route(
         "/{path:path}",
@@ -733,16 +879,32 @@ ee.initialize(authProxyAPIURL, null, onReady, onError);</pre>
             or os.environ.get("GEE_PROJECT", "")
         )
 
+        # Read before the tag is chosen: the client's own tag can be in
+        # the body (see _with_body_workload_tag).
+        try:
+            body = await request.body()
+        except ClientDisconnect:
+            # Browser aborted the request before we finished reading it —
+            # typical map-viewer pattern where pan/zoom cancels in-flight
+            # tile fetches. Client is gone; no one to respond to. Return
+            # a 499 (Nginx's "Client Closed Request") so anything logging
+            # by status still sees this as a disconnect, not a 5xx.
+            return Response(status_code=499)
+
         # 2. Rewrite the query string: strip client-set workloadTag and
         #    the internal tenant param; add our own workload tag on POSTs.
         #    GET requests can't carry unknown query params on most EE
         #    endpoints, so we just strip there without adding.
-        if request.method == "POST":
+        # Operation calls (``operations/<id>:cancel``, ``:delete``) are
+        # POSTs that compute nothing, and Earth Engine refuses a
+        # workloadTag on them ("Unknown name workloadTag: Cannot bind
+        # query parameter"); tagging them made every cancel fail.
+        if request.method == "POST" and not _is_operation_call(path):
             rewritten_query = _rewrite_query_with_workload_tag(
                 request.url.query or "",
                 actual_tenant,
                 tag_builder,
-                request,
+                _with_body_workload_tag(request, body),
                 tenant_query_param,
             )
         else:
@@ -775,16 +937,6 @@ ee.initialize(authProxyAPIURL, null, onReady, onError);</pre>
         is_discovery = "$discovery/rest" in path
         if quota_project and not is_discovery:
             fwd_headers["x-goog-user-project"] = quota_project
-
-        try:
-            body = await request.body()
-        except ClientDisconnect:
-            # Browser aborted the request before we finished reading it —
-            # typical map-viewer pattern where pan/zoom cancels in-flight
-            # tile fetches. Client is gone; no one to respond to. Return
-            # a 499 (Nginx's "Client Closed Request") so anything logging
-            # by status still sees this as a disconnect, not a 5xx.
-            return Response(status_code=499)
 
         # 4. Forward + retry once on 401 (token rotation). Uses the
         # shared ``upstream_client`` (keep-alive connection pool) — see
@@ -914,41 +1066,8 @@ def create_proxy_app(
         # ``src/css/...``, ``src/gee/...``) resolve under the same
         # ``/geeView/`` root, matching what the legacy in-script
         # ``_GeeVizRequestHandler`` served.
-        from fastapi.staticfiles import StaticFiles
-        import os as _os
 
-        class _NoStoreStatic(StaticFiles):
-            """StaticFiles that refuses to be cached.
-
-            ``Map.view()`` REWRITES ``runGeeViz.js`` in place on every
-            call, so the URL never changes while the content does.
-            Starlette's StaticFiles sends ``last-modified`` and ``etag``
-            but no ``Cache-Control``, and with no explicit directive a
-            browser is free to serve a heuristically-fresh copy without
-            revalidating -- which shows the PREVIOUS map, with no error
-            and nothing in the console.
-
-            geeViz's own request handler already forces no-store for
-            exactly this reason (see ``geeView._GeeVizRequestHandler``);
-            running behind this proxy quietly lost it, and the proxy is
-            the default path.
-            """
-
-            async def get_response(self, path, scope):
-                resp = await super().get_response(path, scope)
-                resp.headers["Cache-Control"] = "no-store, must-revalidate"
-                resp.headers["Pragma"] = "no-cache"
-                resp.headers["Expires"] = "0"
-                return resp
-
-        _PKG_DIR = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-        _GEEVIEW_DIR = _os.path.join(_PKG_DIR, "geeView")
-        if _os.path.isdir(_GEEVIEW_DIR):
-            app.mount(
-                "/geeView",
-                _NoStoreStatic(directory=_GEEVIEW_DIR, html=True),
-                name="geeview-static",
-            )
+        mount_geeview(app)
 
     def _list_tenants() -> list:
         if creds is None:

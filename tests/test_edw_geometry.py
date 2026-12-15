@@ -13,6 +13,7 @@ import json
 import pytest
 
 import geeViz.edwLib as edw
+from georest.esri import services as georest_services
 
 UTAH_BOX = {"type": "Polygon", "coordinates": [[[-114.05, 37.0], [-109.04, 37.0],
                                                 [-109.04, 42.0], [-114.05, 42.0],
@@ -23,10 +24,12 @@ UTAH_BOX = {"type": "Polygon", "coordinates": [[[-114.05, 37.0], [-109.04, 37.0]
 def sent(monkeypatch):
     box = {}
 
-    def fake_post(url, params):
+    def fake_post(url, params, timeout=None):
         box.update(params)
         return {"type": "FeatureCollection", "features": []}
-    monkeypatch.setattr(edw, "_post_json", fake_post)
+    # edwLib delegates to georest.usfs.edw, whose queries are
+    # georest.esri.services: the request is built and sent there.
+    monkeypatch.setattr(georest_services, "post_json", fake_post)
     return box
 
 
@@ -54,7 +57,9 @@ class _FakeEEFeature:
 def test_ee_objects_are_converted(sent, obj):
     edw.query_features("EDW_ForestSystemBoundaries_01", 0, geometry=obj)
     assert sent["geometryType"] == "esriGeometryPolygon"
-    assert json.loads(sent["geometry"])["rings"] == UTAH_BOX["coordinates"]
+    # The same ring; georest winds it clockwise, the way Esri reads an exterior.
+    (ring,) = json.loads(sent["geometry"])["rings"]
+    assert sorted(map(tuple, ring)) == sorted(map(tuple, UTAH_BOX["coordinates"][0]))
 
 
 def test_a_bbox_string_stays_an_envelope(sent):
@@ -69,7 +74,8 @@ def test_an_explicit_type_is_kept(sent):
 
 
 def test_an_empty_error_message_still_says_something(monkeypatch):
-    monkeypatch.setattr(edw, "_post_json", lambda url, params: {
+    monkeypatch.setattr(georest_services, "post_json", lambda url, params, timeout=None: {
         "error": {"code": 400, "message": "", "details": ["Invalid geometry."]}})
-    with pytest.raises(RuntimeError, match=r"Invalid geometry\. \(code 400\)"):
+    # georest's shared format_esri_error: "<code> (<details>)".
+    with pytest.raises(RuntimeError, match=r"400 \(Invalid geometry\.\)$"):
         edw.query_features("X", 0, geometry=UTAH_BOX)

@@ -101,6 +101,17 @@ _TOKEN_TTL_SEC = 50 * 60
 # collisions when both are in the same process.
 _DEFAULT_PROXY_PORT = 8889
 
+# Routes a detached proxy must serve, listed by its /health. A proxy left
+# running from an older geeViz can share this version number (development
+# builds do not bump it) yet lack one, so a missing feature makes it stale.
+PROXY_FEATURES = ("geoview",)
+
+
+def _missing_features(health: dict) -> list:
+    """The PROXY_FEATURES a detached proxy's /health does not list."""
+    have = set((health or {}).get("features") or [])
+    return [f for f in PROXY_FEATURES if f not in have]
+
 
 def _gcloud_default_project() -> str:
     """Return ``gcloud config get-value project`` or ``""`` on any
@@ -1077,6 +1088,14 @@ class EECreds:
             # google-auth handles refresh automatically.
             import google.auth
             from google.auth import impersonated_credentials
+            # An impersonation config that carries its own source
+            # credentials (an ADC file of type impersonated_service_account)
+            # is complete as written. Taking the source from ADC instead
+            # would, when that same file IS the ADC, make the target
+            # impersonate itself, which IAM refuses.
+            if isinstance(entry.data, dict) and entry.data.get("source_credentials"):
+                creds, _ = google.auth.load_credentials_from_dict(entry.data, scopes=list(scopes))
+                return creds
             target_email = (entry.client_email
                             or entry.data.get("client_email", ""))
             if not target_email:
@@ -1763,6 +1782,10 @@ class EECreds:
                     stale_reason = (
                         f"version mismatch (proxy={health.get('version')!r} "
                         f"client={_our_version!r})"
+                    )
+                elif _missing_features(health):
+                    stale_reason = (
+                        f"proxy lacks {', '.join(_missing_features(health))}"
                     )
                 elif health.get("tenant_fingerprint") != expected_fp:
                     stale_reason = (

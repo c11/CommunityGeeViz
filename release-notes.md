@@ -1,12 +1,409 @@
 # geeViz Release Notes
 
-## Unreleased
+## 2026.11.4 (November 28, 2026)
 
-### geeViz.esriLib — uncached services draw, feature layers load faster
+### Changed
+
+- `areaChartParams["sankeyTransitionPeriods"]` takes years (the simple way:
+  `[1985, 2000, 2023]`), `[start, end]` ranges, or both mixed:
+  `[[1985, 1988], 1990, 2000, [2021, 2023]]`. A range charts its years' most
+  common class. Only the first entry used to be checked, so a mixed list
+  kept its bare years, or had its ranges duplicated.
+- Every example notebook has Colab and GitHub links, and installs geeViz
+  when it is missing, so the Colab link runs.
+- Requires georest 0.6.3, whose geoView loading bar shows a sliver from the
+  start, pulses while tiles come in and holds still once they are all in.
+- `python -m geeViz.refresh_weather_table --write` re-measures each weather
+  model's archive start and missing months against the live collections and
+  rewrites them in `weather.py`'s model table and `MODELS`.
+
+### Fixed
+
+- The original skin's scripts and styles are stamped with the package
+  version again (`?v=2026.11.4`): 2026.11.2 and 2026.11.3 shipped them still
+  stamped 2026.11.1, so a browser could keep using cached older copies.
+- Several Sankey charts in one notebook all draw, with each flow fading from
+  its source class color to its target class color. Each chart's elements
+  now have ids of their own: before, every chart after the first drew into
+  the first one (VS Code shows a notebook's HTML outputs in one page),
+  leaving only its title, and the first chart's flows were drawn over.
+- A Sankey chart from `summarize_and_chart(chart_type="sankey")` or
+  `chart_sankey_d3` draws in a notebook with `display(chart)`, instead of
+  printing its HTML source. It is still the chart's HTML as a `str` (now a
+  `SankeyHTML`), so saving and editing it work as before.
+- The weather model table is current: WeatherNext 3 has 2025 now (the table
+  said it was missing), and its 0.05 degree station product reaches back to
+  2024-01, not 2026-01.
+
+## 2026.11.3 (November 26, 2026)
+
+- The release notes in the package are the published ones: 2026.11.2 shipped
+  them under "Unreleased" and split across two 2026.11.2 headings. No code
+  changes; everything else is as in 2026.11.2 below.
+
+## 2026.11.2 (November 26, 2026)
+
+### Fixed
+
+- The original skin's map failed to load hammer.js: the copy on
+  hammerjs.github.io changed, its integrity hash no longer matched, and the
+  browser blocked it ("Hammer is not defined"). It now loads hammer.js 2.0.8
+  from cdnjs with that file's hash.
+
+### Examples
+
+- `fsInsights_examples.ipynb` is gone: FIA and LCMS live in georest, and its
+  examples are on georest.io (`usfs_examples`, `guide_forest_inventory`).
+  `geeViz.fsInsights` itself still works.
+- `esri_integration.ipynb` is shorter. It finds its services with georest's
+  portal and EDW search and draws them with `Map.addLayer` and
+  `Map.addTimeLapse` beside an Earth Engine layer, instead of teaching
+  `geeViz.esriLib`. Searching and service metadata are georest's examples now.
+- The example notebooks have short titles, and their section headings are
+  no longer numbered.
+
+### The Delta skin is now called geoView
+
+- The default map viewer is `"geoview"`: `Map.setSkin("geoview")`,
+  `GEEVIZ_SKIN=geoview`. It is the same viewer georest ships as
+  `georest.view`. `"delta"`, its name while it was built, still works
+  everywhere a skin is named (`setSkin`, `GEEVIZ_SKIN`,
+  `refresh_exported_html`) and means `"geoview"`.
+- The viewer's title reads "geeViz geoView", with the geeViz logo.
+  georest's own maps show the georest logo.
+- **Each `Map.view()` keeps its own map.** A notebook that views a Map,
+  changes it and views it again no longer finds its earlier outputs showing
+  the latest map: each view writes `map-<token>-<hash>.json`, and viewing
+  an unchanged map reuses the file.
+- `Map.addEsriFeatureService` (and `addLayer` on the original skin) failed
+  with "unexpected keyword argument 'geometry_precision'" on georest 0.6;
+  geeViz now sends that only to a georest that takes it.
+
+### geoView comes from georest
+
+- **Delta now comes from georest.** The viewer moved into georest as
+  `georest.view` (geoView), so ArcGIS and GeoJSON maps can be drawn without
+  Earth Engine. geeViz needs georest 0.6.2 (`georest>=0.6.2,<0.7`): 0.6.1 shows
+  the geeViz logo, and 0.6.2 queries on a single click with hover names for
+  vector features, and charts tile layers.
+- `Map.view()` with the Delta skin opens `/geoview/geoview.html` and writes
+  the map as a document (`map-<token>.json` beside the run scripts) instead of
+  a run script. The original skin is unchanged.
+- **Hosting exported maps:** an exported Delta page loads its files from
+  `asset_base + "/geoview"`, so a server that serves `asset_base` from
+  geeViz's `geeView` folder must also serve georest's viewer
+  (`georest.view.STATIC_DIR`) there. The eeAuth proxy and the askterra agent
+  do. Saved maps with a run script still refresh onto the new page.
+- **`Map.addLayer` takes anything.** Besides Earth Engine objects: an Earth
+  Engine asset id as a plain string (added as the image, image collection or
+  table it is), an ArcGIS service URL (feature layer, map service or image
+  service; options such as `where`, `layers` and `time` go in the viz), a
+  tile URL with `{z}`, `{x}` and `{y}`, a GeoJSON URL (Delta skin), or
+  GeoJSON text. `Map.addTimeLapse` takes an image collection asset id or a
+  time-enabled ArcGIS service. `examples/addLayerInputsExample.py` shows
+  each. `addEsriFeatureService`, `addTileLayer` and the rest still work.
+- **A reducer for ArcGIS image services.** `viz["reducer"]` (`"min"`,
+  `"max"`, `"mean"`, `"first"`, `"last"`, `"sum"`, `"blend"`, or the matching
+  `ee.Reducer`) combines every raster in the time window per pixel.
+- **Query on tile layers.** The Query tool shows the color under the click
+  with a swatch, and the `classLegendDict` class it matches.
+- `Map.addDynamicMapService(token=...)` is refused on the Delta skin, so a
+  token never lands in a map document; use `Map.addEsriMapService(url,
+  token=...)`.
+
+2026.11.1 was not uploaded to PyPI, so this release also carries everything
+in the 2026.11.1 notes below.
+
+### geoView tools
+
+- **One Measure tool.** Distance and Area are one tool button, with a
+  Distance | Area switch in its options. The button reopens whichever you
+  used last.
+- **Points show while you draw.** Each point placed for Distance, Area or
+  Chart area's Draw shows a dot until the shape is finished (Google shows
+  no vertices on a shape still being drawn), and the readout starts from the
+  first click.
+- **Chart area shows % of area by default.** Switch to hectares or acres with
+  Show as; the choice is kept in that map's URL (``areaChartFormat``, as the
+  original viewer named it), so reloading the map keeps it.
+- **Saved chart images are titled.** A line chart's PNG has the chart title,
+  a line with the area, years, unit and grid, and the legend, at twice the
+  pixels. A Sankey chart's PNG has the same title above it, wrapped to fit.
+- **Opacity sliders** are thinner and stay full width until they nearly meet
+  the layer name, then narrow, and drop under the name only when there is no
+  room.
+- The plain Dark basemap is gone; Dark terrain stays. The Labels button lines
+  up with the basemap tiles.
+- On phones, the Units switch has the same small gap below the tool tabs as
+  on desktop, and layer rows have room on both sides of the loading bar.
+- **Vector layers show their symbol.** A vector row has no legend to open;
+  its swatch is the layer as drawn: a dot, a line or a square for each
+  geometry type it holds, filled only when the layer is filled, in its stroke
+  color, width and dash. Earth Engine vectors, painted on the server, are
+  asked once for their geometry types.
+- **Points and lines are easy to query.** The Query tool finds a point within
+  8 pixels of the click and a line within 5, at any zoom; polygons are still
+  found from inside them.
+- **Maps without Earth Engine layers start without Earth Engine.** The
+  viewer loads Earth Engine when the first Earth Engine layer is added, and a
+  sign-in failure leaves the other layers drawn, with one notice. An Earth
+  Engine tile layer's map request carries that layer's own workload tag; Chart
+  area waits for Earth Engine instead of failing while it loads.
+- **Chart area uploads take a shapefile's parts.** Choose the .shp, .shx,
+  .dbf and .prj together, no .zip needed; they are zipped in the browser and
+  converted like a .zip. A missing .shx or .dbf is named before anything is
+  sent.
+- **Tips can be turned off** with the lightbulb at the end of the tool tabs;
+  the choice is remembered in that browser.
+- Query hides the Units switch (it has nothing to measure), the Measure
+  options sit closer under Units with a gap above the hint, and the opacity
+  slider track is thinner.
+
+### ArcGIS services in geoView
+
+``Map.addEsriMapService``, ``addEsriImageService``, ``addEsriFeatureService``
+and ``addEsriService`` now add the service to a Delta map and fetch nothing
+in Python: the browser draws, queries, legends and charts it, the way the
+ArcGIS JS API does (without it). The original skin, and any layer added with
+``token=``, still fetch in Python as before, so a token never reaches the
+page.
+
+- **Drawn from the service.** Map services are exported tile by tile (cached
+  ones use their own tiles); image services are exported with their
+  rendering rule. Feature layers are fetched for the view as it moves,
+  generalized for the zoom and paged. A layer row says when a view holds more
+  features than the layer draws ("zoom in for the rest") or when the layer is
+  out of its scale range.
+- **The service's own symbology.** Feature layers draw with their renderer:
+  simple, unique value, class breaks, visual variables (color, size,
+  transparency, rotation), heatmap, dot density and pie chart, with marker
+  shapes, dashes, hatches and picture symbols. ``viz_params`` style keys
+  (``strokeColor``, ``fillColor``...) still replace it. A renderer built on
+  an Arcade expression draws with one symbol, and its legend says so.
+- **Legends** come from the service: ``/legend`` swatches for map and image
+  services (one section per sublayer shown), the renderer's classes and
+  ramps for feature layers, "1 dot = N" for dot density.
+- **Query.** Map, tile and image services answer with ``identify``; a
+  time-enabled image service gives its values over time. Feature layers and
+  GeoJSON layers answer by what was clicked (8 pixels for points, 5 for
+  lines, inside for polygons), with every field of the features hit.
+- **Timelapses of time-enabled services.** ``Map.addTimeLapse(url)``, or
+  ``time="all"`` on any ``addEsri*`` method, plays one frame per time step
+  with the same controls as an Earth Engine timelapse. ``time=`` also takes
+  a year, an ISO date or a ``(start, end)`` pair.
+- **Chart area** charts image services with ``computeHistograms`` (class
+  areas, over time for a timelapse, and a Sankey between periods with
+  ``areaChartParams={"sankey": True}``) and feature layers with
+  ``outStatistics`` (features by class, or by ``chartField``). A map with no
+  Earth Engine layers charts without loading Earth Engine.
+- **Elevation follows the mouse,** read from the AWS open terrain tiles
+  (Terrarium: global, one tile answers every point in it), with Earth
+  Engine's GLO-30 as the fallback. It no longer needs Earth Engine.
+- **Slow services draw sooner.** ArcGIS exports go as one 1024 px image per
+  4 by 4 block of map tiles (a service takes as long for 1024 px as for
+  256), and a service timelapse asks only for the frame shown and the next
+  two.
+- New example: ``examples/geoViewEsriExample.py``.
+
+### georest 0.5.2
+
+geeViz now requires ``georest>=0.5.2,<0.6``. georest 0.5.2 files EDW under
+the Forest Service, as ``georest.usfs.edw``, and builds its queries on
+``georest.esri.services``; ``geeViz.edwLib`` uses the new name and works as
+before. ``georest.esri.edw`` still imports the same module, with a
+deprecation warning.
+
+## 2026.11.1 (November 20, 2026)
+
+The first release on PyPI since 2026.8.1. 2026.9.4 was built but never
+uploaded, so this release carries everything since August,
+including the 2026.9.4 notes below.
+
+### georest is the foundation for Esri, EDW and the Forest Service data
+
+geeViz now requires ``georest>=0.5,<0.6``. georest 0.5.0 is the first
+release with the Forest Service clients, so geeViz keeps only what is
+specific to Earth Engine:
+
+- **``geeViz.fsInsights`` is a front door onto ``georest.usfs``.** Every
+  name still works (``fs.estimate``, ``fs.lcms_summary``,
+  ``fs.compare_area``, ...), and ``geeViz.fsInsights.fia`` *is*
+  ``georest.usfs.fia``, the same module object. The copied FIA and LCMS
+  code, its bundled catalogs and its tests moved to georest; geeViz's own
+  FIA tests pass against georest's code. ``FSInsightsError`` is
+  ``georest.usfs.USFSError``.
+- **``geeViz.edwLib`` is a thin layer over ``georest.esri.edw``** that
+  still accepts ``ee.Geometry``, ``ee.Feature`` and
+  ``ee.FeatureCollection`` as a spatial filter. EDW searches find a few more
+  services (georest's catalog is newer), and features keep the service's
+  object id as their ``id`` when it sends one.
+- **``esriLib`` uses ``georest.esri``**, the 0.5 name for ``restesri``.
+- The MCP server's ``search_codebase`` indexes ``georest.usfs`` under its
+  own names, the old ``geeViz.fsInsights.*`` names and short names, so
+  ``search_codebase(name="geeViz.fsInsights.fia.estimate")`` still works.
+
+### New: HRRR weather on demand (``geeViz.hrrr``)
+
+``getHRRR(region, startDate, endDate, variables, bucket)`` brings NOAA's
+3 km HRRR model into Earth Engine for a region and time window: temperature,
+humidity, dewpoint, wind, gusts, precipitation, cloud cover and near-surface
+smoke. It downloads only the fields and area asked for from NOAA's public
+bucket, writes Cloud Optimized GeoTIFFs to your bucket and returns an
+``ee.ImageCollection`` that reads them in place, with a status bar while it
+works. Past hours come from each hour's analysis, hours ahead from the
+newest run that reaches them. HRRR's grid-relative winds are rotated to true
+north (unrotated they were off by up to 25 degrees against ERA5).
+``pip install "geeViz[hrrr]"`` adds rasterio and tqdm. See
+``examples/hrrr_examples.ipynb``.
+
+### Maps: Delta, a new viewer skin, is the default
+
+- **Delta** is a redesigned map viewer: one left pane for layers and
+  legends, a right pane for tools and results, a top bar with search and
+  the basemap, and light and dark themes that follow the device. Phones
+  get their own layout. The original skin is still available.
+- ``Map.setSkin("delta")`` or ``Map.setSkin("original")`` picks the skin for
+  ``Map.view()`` and exported maps; the ``GEEVIZ_SKIN`` environment
+  variable sets the default. A new ``Map`` uses Delta.
+- Wind layers in Delta keep the original's color ramp legend with a moving
+  particle, and two opacity sliders (particles above the speed field).
+- With Query on, the cursor shows a question mark.
+- ``geeViz.viewerPages.refresh_exported_html`` rebuilds a saved map page on
+  today's viewer, in either skin, from the layers the page carries. It needs
+  no Earth Engine call.
+
+### Maps
+
+- The map check points a hand-styled single-class layer to ``autoViz``, a
+  set of year-by-year layers to a time lapse, warns when a layer draws as
+  one flat color, and no longer calls a point-centered map blank. A layer
+  that passed with warnings is reported as such, not as a clean pass.
+- ``Map.addLayer`` takes Earth Engine's ``opacity`` argument.
+- A quote in a layer name no longer blanks the whole map.
+- Exported maps carry a browser Maps key, never the server key.
+
+### Reports print to PDF from their HTML
+
+- ``Report.generate(format="html", output_path=...)`` also writes a PDF
+  beside the HTML (``report.html`` gives ``report.pdf``, at
+  ``report.pdf_path``); ``pdf=False`` skips it. ``Report.to_pdf()`` prints
+  on demand, and ``rl.html_to_pdf(html)`` prints any other geeViz page.
+- The PDF is the HTML, printed by Chrome, Edge or Chromium through
+  Playwright: charts stay vector, tables break between rows and repeat
+  their header, each GIF becomes a grid of its frames, and every page gets
+  a page number. Without Playwright the browser's own print is used, with
+  no page numbers. Playwright is part of ``geeViz[mcp]``.
+- ``generate(format="pdf")`` is deprecated, along with its separate static
+  layout (kaleido images, pdfkit and wkhtmltopdf).
+
+### Sentinel-3 OLCI
+
+- ``gil.getS3(area, startDate, endDate)`` returns Sentinel-3 OLCI as
+  top-of-atmosphere reflectance (0-1), cloud masked, with the bands other
+  geeViz functions look for (``blue``, ``green``, ``red``, ``re1``-``re3``,
+  ``nir``). ``COPERNICUS/S3/OLCI`` is radiance with no sun angles, and in
+  many images Earth Engine stores its bands one too high (the band named
+  Oa17 holds Oa16); ``s3OLCIFixBandShift`` detects that pixel by pixel and
+  relabels, so red, NIR and NDVI come out right.
+
+### Esri services
+
+- Uncached Image Services and Dynamic Map Services draw, and feature
+  layers fetch display geometry; see the esriLib section below.
+- Feature Service fields with a period in their name load into Earth
+  Engine, GeoJSON reaches ``run_code`` with string feature ids, and
+  ``addEsriFeatureService`` says when the service truncated a layer.
+
+### Data and analysis
+
+- ``getAdminBoundaries`` reaches districts below a city level.
+- ``getBuildings`` drops footprints drawn inside out.
+- ``search_datasets`` marks insiders-only community datasets as unreadable.
+- ``fia_estimate`` can ask FIA for one total over several rows, and lists
+  each row once in one-way tables.
+- ``getFoliageChange`` (post minus leaf-on), with Sentinel-2 via
+  ``superSimpleGetS2``.
+- fireLib: crown fire initiation needs a canopy to initiate into.
+- Forecasts come from the newest complete run; WeatherNext 3 reaches back
+  to 2024.
+
+### Agent and MCP server
+
+- ``run_code``: a refusal says nothing ran and names what is not defined;
+  output reaches the model whole; typed-in data is questioned; a tool that
+  captures its own prints no longer takes other sessions' output; saved
+  scripts count the ``getInfo`` limit per block.
+- Reports, chart labels and test logs keep their output whole instead of
+  truncating it.
+- Instructions: find the data, use it, and compute statistics only when they
+  change the next step or were asked for (a land cover classification went
+  from 28 run_code calls to 8); a recipe for land cover over several years
+  (one model per sensor, every year, agreement with a reference map called
+  agreement); and a memory-limit error points to sampling the labels first
+  instead of swapping in a raw collection with a hand-written cloud mask.
+- Instructions: CARTO raster basemaps need an API key now (use Esri tiles
+  or CARTO's vector styles), pixel-unit operations change with zoom, and
+  sketches are not data.
+
+- Tools from different sessions run at the same time instead of queueing
+  behind one another; within one session, the tools that read or change the
+  map, namespace or outputs still run one at a time, in order.
+- ``inspect_asset`` keeps results for 24 hours (``GEEVIZ_INSPECT_CACHE_TTL``
+  seconds), so a repeat Sentinel-2 lookup no longer takes 10 s. Private
+  assets are cached per user.
+- Vector results are saved as GeoJSON, and the chat's download button
+  offers KML, GeoPackage and a zipped Shapefile from it.
+- Instructions: a quantity with a known range (slope, an index, a
+  percentage) gets a fixed stretch; ``auto_viz`` is for ranges that depend
+  on the place.
+
+### Wind
+
+- The speed raster stays where it was painted while the map pans, and
+  moves with the map until the next paint lands, instead of showing old
+  pixels in a new place.
+
+### eeAuth
+
+- An impersonation config that carries its own source credentials is used
+  as written (it used to impersonate itself, which IAM refuses).
+- Export cancels go through the proxy without a workload tag, which Earth
+  Engine refuses on operation calls; every cancel through the proxy used
+  to fail and the export kept running.
+
+### geeViz.eeCatalogHelpers: publishing data to the Earth Engine catalog
+
+- **New `geeViz.eeCatalogHelpers` package.** Offline-safe (standard library
+  only at import) helpers for text/parsing, Jsonnet rendering, image
+  properties, ingest planning (`BandProfile`, `PlannedBand`, `PlannedImage`,
+  `build_planned_bands`, `write_manifest_preview`), discovery, catalog
+  artifacts and table schemas. Optional GDAL raster helpers
+  (`convert_tif_to_cog`, `confirm_cog`, `validate_tif_for_ingest`) load GDAL
+  only when called. `ingest_planned_image` lazily submits a planned image
+  through `assetManagerLib`. See `docs/eecataloghelpers.md`.
+- **`ingestFromGCSImagesAsBands` no longer mutates its inputs.** The caller's
+  list and `properties` are copied; entries are validated (`gs://` URI,
+  band name, pyramiding policy, numeric nodata) before anything is submitted.
+  The manifest uses `tileset_id`, `pyramiding_policy` and `missing_data`
+  (camel-case input keys are unchanged), and the `startIngestion` result is
+  returned.
+- **New `assetManagerLib.upload_tif`**: strict, shell-free `gcloud` upload to
+  an explicit object URI that raises with diagnostics on failure (and
+  `FileExistsError` rather than a silent skip when the object exists and
+  `overwrite=False`).
+- **New exception-raising asset operations** in `assetManagerLib`:
+  `ensure_asset_folder/path/parent_asset_path`, `get_asset`,
+  `get_asset_if_exists`, `list_child_asset_basenames`,
+  `find_missing_collection_children`, `copy_asset`, `copy_collection`,
+  `promote_assets_to_catalog`, `normalize_asset_type`, `asset_basename`.
+- Legacy camel-case functions (`uploadTifToGCS`, `batchCopy`,
+  `ee_asset_exists`, `create_asset` and the rest) are unchanged.
+
+### geeViz.esriLib: uncached services draw, feature layers load faster
 
 - **Uncached Image Services draw.** ``addEsriImageService`` used
-  ``<url>/tile/{z}/{y}/{x}`` for every service, and an uncached one —
-  every NAIP service on IIPP — answers 404 for every tile, so the layer
+  ``<url>/tile/{z}/{y}/{x}`` for every service, and an uncached one
+  (every NAIP service on IIPP) answers 404 for every tile, so the layer
   was blank. It now reads the service metadata and draws services with no
   tile cache through ``exportImage``, re-rendered for the viewport.
 - **Dynamic Map Services draw.** ``Map.addDynamicMapService`` (and so
@@ -22,7 +419,7 @@
   ``queryFeatureService(max_allowable_offset=...)``; with an older georest
   the fetch is exact, as before.
 - The ``esri_integration`` example uses georest for search and metadata
-  (the ``esriLib`` wrappers are deprecated) and NAIP_plus — NAIP2023_CONUS
+  (the ``esriLib`` wrappers are deprecated) and NAIP_plus, because NAIP2023_CONUS
   has no Utah, so it drew nothing over Salt Lake City.
 
 ## 2026.9.4 — September 24, 2026

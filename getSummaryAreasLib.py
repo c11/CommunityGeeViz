@@ -89,8 +89,17 @@ _FIELDMAPS = {
     4: "projects/sat-io/open-datasets/field-maps/edge-matched-humanitarian/adm4_polygons",
 }
 
+# geoBoundaries high-precision single-country boundaries (community catalog,
+# levels 0-4). Reaches units the level-2 sources lump together, such as the
+# districts of a city that a country counts as one level-2 unit.
+_GEOB_HP = {
+    level: f"projects/sat-io/open-datasets/geoboundaries/HPSCGS-ADM{level}"
+    for level in range(5)
+}
+
 _ADMIN_SOURCES = {
     "geob": _GEOB_V6,
+    "geobhp": _GEOB_HP,
     "gaul": _GAUL_2015,
     "gaul2024": _GAUL_2024,
     "fieldmaps": _FIELDMAPS,
@@ -99,6 +108,7 @@ _ADMIN_SOURCES = {
 # Name properties for each source (the column containing the admin unit name)
 _ADMIN_NAME_PROPS = {
     "geob": "shapeName",
+    "geobhp": "shapeName",
     "gaul": lambda level: f"ADM{level}_NAME",
     "gaul2024": lambda level: f"gaul{level}_name",
     "fieldmaps": lambda level: f"adm{level}_name",
@@ -125,6 +135,26 @@ def _to_geometry(area):
     elif isinstance(area, ee.Geometry):
         return area
     raise TypeError(f"Expected ee.FeatureCollection, ee.Feature, or ee.Geometry, got {type(area)}")
+
+
+_FOREST_SUFFIXES = (" National Forest", " National Forests")
+_DISTRICT_SUFFIXES = (" Ranger District",)
+
+
+def _usfs_name_filter(prop, names, suffixes):
+    """Filter on a Forest Service unit name, short or full.
+
+    ``"Lolo"`` finds ``"Lolo National Forest"`` and ``"Cave Creek"`` finds
+    ``"Cave Creek Ranger District"``: each name is tried as given and
+    with each of the unit's usual suffixes.
+    """
+    if isinstance(names, str):
+        names = [n.strip() for n in names.split(",") if n.strip()]
+    candidates = []
+    for n in names:
+        candidates.append(n)
+        candidates.extend(n + s for s in suffixes if not n.lower().endswith(s.lower()))
+    return ee.Filter.inList(prop, candidates)
 
 
 def _filter_bounds(asset_id, area=None):
@@ -218,13 +248,22 @@ def getAdminBoundaries(area=None, level=0, source="geob", name=None):
     - **0** — Countries
     - **1** — States / provinces
     - **2** — Districts / counties / municipalities
-    - **3** — Sub-districts / wards (FieldMaps only)
-    - **4** — Neighborhoods / localities (FieldMaps only)
+    - **3** — Sub-districts / wards (geobhp, FieldMaps)
+    - **4** — Neighborhoods / localities (geobhp, FieldMaps)
+
+    Countries number their levels differently: in some, level 2 is a whole
+    city and the city's districts are level 3. If a unit is missing at one
+    level, or comes back as its parent, try the next level down and the
+    ``"geobhp"`` source before falling back to anything drawn by hand.
 
     Available sources and their level coverage:
 
     - ``"geob"`` — geoBoundaries v6.0 (official GEE catalog, levels 0–2).
       Name property: ``shapeName``.
+    - ``"geobhp"`` — geoBoundaries high-precision single-country
+      boundaries (community catalog, levels 0–4). Name property:
+      ``shapeName``. Reaches units the level-2 sources lump together;
+      its geometries are larger and slower, so use it only for those.
     - ``"gaul"`` — FAO GAUL 2015 (official GEE catalog, levels 0–2).
       Name property: ``ADM{level}_NAME`` (e.g. ``ADM0_NAME``).
     - ``"gaul2024"`` — FAO GAUL 2024 (community catalog, levels 0–2).
@@ -253,6 +292,7 @@ def getAdminBoundaries(area=None, level=0, source="geob", name=None):
         >>> states = getAdminBoundaries(my_area, level=1)
         >>> districts = getAdminBoundaries(my_area, level=2, source="gaul")
         >>> wards = getAdminBoundaries(my_area, level=3)  # auto-uses FieldMaps
+        >>> city_districts = getAdminBoundaries(my_area, level=3, source="geobhp")
         >>> brazil = getAdminBoundaries(level=0, name="Brazil")
         >>> mt_state = getAdminBoundaries(level=1, name="Montana")
     """
@@ -265,15 +305,16 @@ def getAdminBoundaries(area=None, level=0, source="geob", name=None):
     asset = source_assets.get(level)
 
     # Auto-fallback to FieldMaps for levels not in the requested source
-    if asset is None and source != "fieldmaps":
-        asset = _FIELDMAPS.get(level)
+    if asset is None and source != "fieldmaps" and level in _FIELDMAPS:
+        asset = _FIELDMAPS[level]
+        source = "fieldmaps"
 
     if asset is None:
         available = sorted(source_assets.keys())
         raise ValueError(
             f"Admin level {level} is not available for source {source!r}. "
             f"Available levels: {available}. "
-            f"Levels 3–4 are available via source='fieldmaps'."
+            f"Levels 3–4 are available via source='geobhp' or 'fieldmaps'."
         )
 
     fc = _filter_bounds(asset, area)
@@ -518,8 +559,9 @@ def getUSFSForests(area=None, region=None, forest_name=None):
         area (optional): Spatial filter.
         region (str or list, optional): USFS region number(s)
             (e.g. ``"01"`` or ``"01,04"``).
-        forest_name (str or list, optional): Forest name(s)
-            (e.g. ``"Lolo"`` or ``"Lolo,Bitterroot"``).
+        forest_name (str or list, optional): Forest name(s), short or
+            full (e.g. ``"Lolo"``, ``"Lolo National Forest"`` or
+            ``"Lolo,Bitterroot"``).
 
     Returns:
         ee.FeatureCollection.
@@ -535,12 +577,7 @@ def getUSFSForests(area=None, region=None, forest_name=None):
         else:
             fc = fc.filter(ee.Filter.inList("REGION", region))
     if forest_name is not None:
-        if isinstance(forest_name, str):
-            forest_name = [n.strip() for n in forest_name.split(",") if n.strip()]
-        if len(forest_name) == 1:
-            fc = fc.filter(ee.Filter.eq("FORESTNAME", forest_name[0]))
-        else:
-            fc = fc.filter(ee.Filter.inList("FORESTNAME", forest_name))
+        fc = fc.filter(_usfs_name_filter("FORESTNAME", forest_name, _FOREST_SUFFIXES))
     return fc
 
 
@@ -554,22 +591,18 @@ def getUSFSDistricts(area=None, forest_name=None, region=None, district_name=Non
 
     Args:
         area (optional): Spatial filter.
-        forest_name (str or list, optional): National Forest name(s).
+        forest_name (str or list, optional): National Forest name(s),
+            short or full (``"Tonto"`` or ``"Tonto National Forest"``).
         region (str or list, optional): USFS region number(s).
-        district_name (str or list, optional): District name(s)
-            (matches ``DISTRICTNA``).
+        district_name (str or list, optional): District name(s), short
+            or full (``"Cave Creek"`` or ``"Cave Creek Ranger District"``).
 
     Returns:
         ee.FeatureCollection.
     """
     fc = _filter_bounds(_USFS_DISTRICTS, area)
     if forest_name is not None:
-        if isinstance(forest_name, str):
-            forest_name = [n.strip() for n in forest_name.split(",") if n.strip()]
-        if len(forest_name) == 1:
-            fc = fc.filter(ee.Filter.eq("FORESTNAME", forest_name[0]))
-        else:
-            fc = fc.filter(ee.Filter.inList("FORESTNAME", forest_name))
+        fc = fc.filter(_usfs_name_filter("FORESTNAME", forest_name, _FOREST_SUFFIXES))
     if region is not None:
         if isinstance(region, str):
             region = [r.strip().zfill(2) for r in region.split(",") if r.strip()]
@@ -580,12 +613,7 @@ def getUSFSDistricts(area=None, forest_name=None, region=None, district_name=Non
         else:
             fc = fc.filter(ee.Filter.inList("REGION", region))
     if district_name is not None:
-        if isinstance(district_name, str):
-            district_name = [n.strip() for n in district_name.split(",") if n.strip()]
-        if len(district_name) == 1:
-            fc = fc.filter(ee.Filter.eq("DISTRICTNA", district_name[0]))
-        else:
-            fc = fc.filter(ee.Filter.inList("DISTRICTNA", district_name))
+        fc = fc.filter(_usfs_name_filter("DISTRICTNA", district_name, _DISTRICT_SUFFIXES))
     return fc
 
 
@@ -737,29 +765,40 @@ def getBuildings(area, source="vida"):
         Building collections are very large.  Use a small study area
         or the query may be slow / exceed memory limits.
 
+        Footprints drawn inside out (Earth Engine reads them as the whole
+        globe) are dropped, so a few real buildings can be missing.  That
+        check computes each footprint's area, so counting and painting
+        cost more than reading the raw collection.
+
     Example:
         >>> buildings = getBuildings(ee.Geometry.Point([-111, 40.7]).buffer(1000))
     """
     geom = _to_geometry(area)
 
     if source == "google":
-        return ee.FeatureCollection(_GOOGLE_OPEN_BUILDINGS).filterBounds(geom)
-
-    if source == "vida":
-        return _get_multi_country_fc(
+        fc = ee.FeatureCollection(_GOOGLE_OPEN_BUILDINGS).filterBounds(geom)
+    elif source == "vida":
+        fc = _get_multi_country_fc(
             geom,
             root=_VIDA_COMBINED_ROOT,
             key_type="iso3",
         )
-
-    if source == "ms":
-        return _get_multi_country_fc(
+    elif source == "ms":
+        fc = _get_multi_country_fc(
             geom,
             root=_MS_BUILDINGS_ROOT,
             key_type="country_name",
         )
+    else:
+        raise ValueError(f"Unknown building source: {source!r}. Use 'vida', 'ms', or 'google'.")
 
-    raise ValueError(f"Unknown building source: {source!r}. Use 'vida', 'ms', or 'google'.")
+    # Some footprints wind the wrong way, so Earth Engine reads them as the
+    # whole Earth minus the building: they intersect every area and paint
+    # every pixel. No building is anywhere near 1e10 m2; drop them.
+    return fc.map(
+        lambda f: ee.Algorithms.If(f.geometry().area(1000).lt(1e10), f, None),
+        True,
+    )
 
 
 # Country-name mapping for MS Buildings (ISO-3 → folder name)
@@ -1011,7 +1050,7 @@ def getUSNationalParks(area=None, name=None, park_names=None, park_name=None):
 AVAILABLE_SUMMARY_AREAS = {
     "admin_boundaries": {
         "function": "getAdminBoundaries",
-        "description": "Admin boundaries: level 0 (countries), 1 (states), 2 (counties), 3 (sub-districts), 4 (localities). Sources: geob, gaul, gaul2024, fieldmaps.",
+        "description": "Admin boundaries: level 0 (countries), 1 (states), 2 (counties), 3 (sub-districts), 4 (localities). Sources: geob, geobhp, gaul, gaul2024, fieldmaps.",
     },
     "us_states": {
         "function": "getUSStates",

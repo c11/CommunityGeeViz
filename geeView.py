@@ -126,6 +126,97 @@ py_viz_dir = os.path.dirname(__file__)
 
 # Specify location of files to run
 template = os.path.join(py_viz_dir, geeViewFolder, "index.html")
+
+# Viewer skins and the page export_html writes for each live in
+# viewerPages (no Earth Engine import, so a host can rebuild saved maps
+# without initializing Earth Engine). GEEVIZ_SKIN picks the default;
+# Map.setSkin() overrides.
+from geeViz.viewerPages import (  # noqa: E402
+    SKINS, DEFAULT_SKIN, SKIN_ALIASES, geoview_template, delta_template, refresh_exported_html,
+    _resolve_skin, _export_page,
+)
+import re as _re_cmd  # noqa: E402
+import time as _time_mod  # noqa: E402
+_SKIN_PAGES = {"original": "geeView/", "geoview": "geoview/geoview.html"}
+
+# ---- the geoView skin's map document (georest.view) ----
+# Map commands are recorded as JavaScript calls for the original skin's map
+# script; the document carries them as data: [name, *args].
+_CMD_CALL = _re_cmd.compile(r"^(?:(Map|map|areaChart)\.)?(\w+)\((.*)\)$", _re_cmd.S)
+_CMD_SET = _re_cmd.compile(r"^(?:(Map)\.)?(\w+)\s*=\s*(.+)$", _re_cmd.S)
+
+
+def _command_to_data(cmd):
+    """A recorded map command as document data, [name, *args]; ValueError
+    naming any command that cannot be read."""
+    c = str(cmd).strip().rstrip(";").strip()
+    m = _CMD_CALL.match(c)
+    try:
+        if m:
+            obj, name, args = m.groups()
+            vals = json.loads("[" + args + "]") if args.strip() else []
+            if obj == "map" and name == "setZoom":
+                return ["mapSetZoom", *vals]
+            if obj == "areaChart" and name == "populateChartLayerSelect":
+                return ["populateChartLayerSelect"]
+            if obj is None and name == "synchronousCenterObject":
+                return ["synchronousCenterObject", *vals]
+            if obj == "Map":
+                return [name, *vals]
+        else:
+            m = _CMD_SET.match(c)
+            if m:
+                obj, name, val = m.groups()
+                return ["setProperty" if obj else "setGlobal", name, json.loads(val)]
+    except ValueError:
+        pass
+    raise ValueError("Cannot put the map command {!r} in a map document".format(cmd))
+
+
+def _write_map_document(run_dir, token, doc_json, now=None):
+    """Write a geoView map's document beside the run scripts and return its
+    path, removing documents not rewritten for a week.
+
+    Named map-<token>-<hash of the document>.json: each view of a Map keeps
+    the map it showed (a notebook's earlier outputs do not change when the
+    Map does), and viewing an unchanged map again reuses the file."""
+    import glob
+    now = _time_mod.time() if now is None else now
+    for old in glob.glob(os.path.join(run_dir, "map-*.json")):
+        try:
+            if now - os.path.getmtime(old) > _OWN_RUN_MAX_AGE_S:
+                os.remove(old)
+        except OSError:
+            pass
+    import hashlib
+    digest = hashlib.sha256(doc_json.encode("utf-8")).hexdigest()[:12]
+    path = os.path.join(run_dir, "map-{}-{}.json".format(token, digest))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(doc_json)
+    return path
+
+
+# A geoView Map's own run script: runGeeViz-<token>.js beside the shared one.
+# Scripts not rewritten for a week are removed (one per Map object, so a
+# long-lived folder would otherwise collect one per notebook kernel).
+_OWN_RUN_MAX_AGE_S = 7 * 24 * 3600
+
+
+def _write_own_run_script(run_dir, token, run_js, now=None):
+    import glob
+    import time as _time
+
+    now = _time.time() if now is None else now
+    for old in glob.glob(os.path.join(run_dir, "runGeeViz-*.js")):
+        try:
+            if now - os.path.getmtime(old) > _OWN_RUN_MAX_AGE_S:
+                os.remove(old)
+        except OSError:
+            pass
+    path = os.path.join(run_dir, "runGeeViz-{}.js".format(token))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(run_js)
+    return path
 ee_run_dir = os.path.join(py_viz_dir, geeViewFolder, "src/gee/gee-run/")
 if os.path.exists(ee_run_dir) == False:
     os.makedirs(ee_run_dir)
@@ -363,7 +454,7 @@ import threading as _threading
 
 #: Largest exported map page, in bytes. Not arbitrary: a hosted map is
 #: served through Cloud Run, which refuses a response over 32 MiB, and the
-#: agent drops any artifact over 64 MiB. A page over either never reaches
+#: agent drops an HTML artifact over 31 MiB. A page over either never reaches
 #: the browser -- and before this guard, nothing told the model, so it
 #: reported a map the user never saw. Override per call with
 #: ``export_html(max_bytes=...)`` or process-wide with GEEVIZ_EXPORT_MAX_MB.
@@ -391,6 +482,95 @@ def _export_max_bytes(explicit=None) -> int:
 #: viewer.
 _EE_VIZ_KEYS = ("bands", "min", "max", "gain", "bias", "gamma", "palette",
                 "opacity", "format")
+
+
+def _transition_periods(periods):
+    """Sankey transition periods as ``[start, end]`` pairs.
+
+    Each entry is a year (``1990``, the simple way: a period of that one
+    year) or a list of years taken as a range (``[1985, 1988]``: the first to
+    the last; a range charts its years' most common class). Lists mix both:
+    ``[[1985, 1988], 1990, 2000, [2021, 2023]]``.
+    """
+    out = []
+    for p in periods:
+        if isinstance(p, (list, tuple)):
+            if not p:
+                raise TypeError("A sankeyTransitionPeriods entry is an empty list: give a year or [start, end].")
+            out.append([int(p[0]), int(p[-1])])
+        elif isinstance(p, (int, float, str)) and not isinstance(p, bool):
+            out.append([int(p), int(p)])
+        else:
+            raise TypeError(
+                f"sankeyTransitionPeriods entries are years (e.g. 1985) or [start, end] lists "
+                f"(e.g. [1985, 1987]), got {type(p).__name__}"
+            )
+    return out
+
+
+def _hand_styled_class_warning(viz: dict) -> str | None:
+    """A one-class layer drawn with a hand-picked color instead of autoViz.
+
+    ``{'palette': ['ffd700']}`` or ``{'min': 1, 'max': 1, ...}`` is how a
+    mask (``.eq(20).selfMask()``) gets drawn when it is not treated as
+    thematic data. The map shows it, but the legend has no class name and
+    an area chart has nothing to label. A sugarcane map drew four years
+    that way and then its time lapse the same way, until the user asked
+    for autoViz (session e4561fe2, 2026-10-22).
+    """
+    if not isinstance(viz, dict) or viz.get("autoViz"):
+        return None
+    pal = viz.get("palette")
+    if isinstance(pal, str):
+        pal = [p for p in pal.split(",") if p.strip()]
+    one_color = isinstance(pal, (list, tuple)) and len(pal) == 1
+    lo, hi = viz.get("min"), viz.get("max")
+    flat = lo is not None and lo == hi
+    if not (one_color or flat):
+        return None
+    return ("Styled by hand as a single class (a one-color palette or min == max). "
+            "A mask or class layer is thematic: set <band>_class_values, "
+            "_class_names and _class_palette on the image and use "
+            "{'autoViz': True, 'canAreaChart': True} (for a .selfMask() layer add "
+            "'areaChartParams': {'shouldUnmask': True, 'unmaskValue': 0}), so the "
+            "legend names the class and the area chart works.")
+
+
+import re as _re_mod
+
+_YEAR_IN_NAME = _re_mod.compile(r"(?<!\d)(19\d\d|20\d\d|21\d\d)(?!\d)")
+
+
+def _year_layer_groups(layers: list) -> dict:
+    """Groups of 3+ single-year raster layers that differ only by the year.
+
+    ``layers`` is ``[(name, is_time_lapse), ...]``. Returns ``{name: [years]}``
+    for each layer in such a group. "Sugarcane Extent (1995)", "(2005)",
+    "(2015)" and "(2023)" are one series that belongs in a time lapse.
+    """
+    groups = {}
+    for name, is_tl in layers:
+        if is_tl or not isinstance(name, str):
+            continue
+        years = _YEAR_IN_NAME.findall(name)
+        if len(years) != 1:
+            continue
+        groups.setdefault(_YEAR_IN_NAME.sub("#", name), []).append((name, years[0]))
+    out = {}
+    for members in groups.values():
+        years = sorted({y for _, y in members})
+        if len(years) >= 3:
+            for name, _ in members:
+                out[name] = years
+    return out
+
+
+def _year_layer_warning(years: list) -> str:
+    return (f"One of {len(years)} single-year layers of the same series "
+            f"({', '.join(years)}). Change over time belongs in one time lapse: "
+            f"build an ee.ImageCollection with system:time_start on each frame and "
+            f"add it with Map.addTimeLapse(ic, {{'autoViz': True, 'canAreaChart': True}}, name), "
+            f"without waiting to be asked. A summary layer can go alongside it.")
 
 
 def _ee_viz_params(viz: dict) -> dict:
@@ -579,6 +759,19 @@ class _GeeVizRequestHandler(http.server.SimpleHTTPRequestHandler):
         kwargs["directory"] = py_viz_dir
         super().__init__(*args, **kwargs)
 
+    def translate_path(self, path):
+        # /geoview/... is the geoView skin's viewer, from the installed georest
+        p = urlparse(path).path
+        if p == "/geoview" or p.startswith("/geoview/"):
+            from georest.view import STATIC_DIR as _geoview_dir
+            here = self.directory
+            try:
+                self.directory = _geoview_dir
+                return super().translate_path(path[len("/geoview"):] or "/")
+            finally:
+                self.directory = here
+        return super().translate_path(path)
+
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         """Silence per-request access logs.
 
@@ -723,10 +916,43 @@ class _GeeVizRequestHandler(http.server.SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):  # noqa: N802 - stdlib API
-        """Proxy ``/ee-api/*`` POSTs; anything else → 405."""
+        """Convert ``/ee-api[/t/<tenant>]/convert/vector`` here; proxy
+        other ``/ee-api/*`` POSTs; anything else → 405."""
+        from geeViz.eeAuth import vector_convert as _vc
+        if _vc.is_convert_path(self.path):
+            return self._convert_vector()
         if self._is_ee_api():
             return self._proxy_ee_api()
         self.send_error(405, "Method Not Allowed")
+
+    def _convert_vector(self) -> None:
+        """Vector upload conversion (``geeViz.eeAuth.vector_convert``),
+        answered by this server itself so direct-token mode, with no
+        eeAuth proxy behind it, converts too. Same code as the proxy's
+        ``/ee-api/convert/vector``; no CORS headers, like the rest of
+        this server."""
+        from geeViz.eeAuth import vector_convert as _vc
+        headers = dict(self.headers.items())
+        rejected = _vc.request_rejection(headers)
+        if rejected:
+            status, body = rejected
+            # The body is unread; do not reuse the connection.
+            self.close_connection = True
+        else:
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                n = 0
+            body = self.rfile.read(n) if n > 0 else b""
+            status, body = _vc.handle_upload(headers, body)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def do_PUT(self):  # noqa: N802 - stdlib API
         """Proxy ``/ee-api/*`` PUTs; anything else → 405."""
@@ -1064,11 +1290,12 @@ class mapper:
             resolve this automatically from `ee.Initialize(project=...)`; set
             it manually if `Map.view()` logs `project=None`.
 
-        turnOffLayersWhenTimeLapseIsOn (bool, default True): Whether all
-            other layers should be turned off when a time lapse is turned
-            on. Default is True to avoid confusing layer-order rendering
-            when time lapses and non-time lapses are visible at the same
-            time. Set to False if you want them visible simultaneously.
+        turnOffLayersWhenTimeLapseIsOn (bool or None, default None): Whether
+            all other layers should be turned off when a time lapse is turned
+            on. None uses the skin's default: True in the original skin, where
+            a time lapse draws above other layers whatever their order, and
+            False in the geoView skin, where a time lapse stacks in layer-list
+            order like any other layer. Set True or False to choose.
             
         showToolTipModal (bool, default False): Whether to show the tooltip modal when the map is loaded.
     """
@@ -1144,10 +1371,19 @@ class mapper:
         # here raises NameError — which breaks `import geeViz.geeView`
         # outright.
         self._port_explicit = int(port) != int(self._DEFAULT_PORT)
+        self.skin = _resolve_skin()
         self.layerNumber = 1
         self.idDictList = []
         self.mapCommandList = []
         self.ee_run_name = "runGeeViz"
+        # This Map's own run script name for the geoView skin
+        # (runGeeViz-<token>.js, named in the page url as ?run=<token>), so two
+        # notebooks viewing at once never load each other's layers. The shared
+        # runGeeViz.js is still written for the original skin and exports.
+        import secrets as _secrets
+        self._run_token = _secrets.token_hex(8)
+        # The viewer URL the last view() built (None before the first).
+        self.view_url = None
 
         self.typeLookup = {
             "Image": "geeImage",
@@ -1172,7 +1408,8 @@ class mapper:
         self.serviceKeyPath = None
         self.queryWindowMode = "sidePane"
         self.project = ee.data._get_state().cloud_api_user_project
-        self.turnOffLayersWhenTimeLapseIsOn = True
+        # None: the skin's default (True for the original, False for geoView)
+        self.turnOffLayersWhenTimeLapseIsOn = None
         self.showToolTipModal = False
 
         # eeAuth mode override for Map.view() — takes precedence over
@@ -1206,9 +1443,25 @@ class mapper:
 
     ######################################################################
     # Function for adding a layer to the map
-    def addLayer(self, image: ee.Image | ee.ImageCollection | ee.Geometry | ee.Feature | ee.FeatureCollection, viz: dict = {}, name: str | None = None, visible: bool = True):
+    def addLayer(self, image: ee.Image | ee.ImageCollection | ee.Geometry | ee.Feature | ee.FeatureCollection | str | dict, viz: dict = {}, name: str | None = None, visible: bool = True, opacity: float | None = None):
         """
-        Adds GEE object to the mapper object that will then be added to the map user interface with a `view` call.
+        Adds a layer to the mapper object that will then be added to the map user interface with a `view` call.
+
+        ``image`` can be any of these; geeViz works out which:
+
+        - an Earth Engine object (``ee.Image``, ``ee.ImageCollection``, ``ee.FeatureCollection``, ...);
+        - an Earth Engine asset id (``"USGS/SRTMGL1_003"``), added as the image, image collection or table it is;
+        - an ArcGIS service URL (``.../FeatureServer/0``, ``.../MapServer``, ``.../ImageServer``) or a portal
+          search result. ``viz`` carries its options too: ``layers``, ``where``, ``maxFeatures``, ``time`` (one
+          period), ``renderingRule``, ``mosaicRule``, ``bandIds``, and ``reducer`` (how an image service combines
+          overlapping rasters: ``"first"``, ``"last"``, ``"min"``, ``"max"``, ``"mean"``, ``"sum"``, ``"blend"``,
+          or the matching ``ee.Reducer``, such as ``ee.Reducer.max()``);
+        - a tile URL with ``{z}``, ``{x}`` and ``{y}``. Query shows the color under the click, and the
+          ``classLegendDict`` class it matches;
+        - GeoJSON: a URL (``.geojson``, ``.json`` or ``f=geojson``, geoView skin), text, or a dict.
+
+        For a time-enabled ArcGIS image or map service, or an image collection, shown as a time lapse (one frame
+        per time step), use ``addTimeLapse`` instead.
 
         Args:
             image (ImageCollection, Image, Feature, FeatureCollection, Geometry): ee object to add to the map UI.
@@ -1296,8 +1549,9 @@ class mapper:
 
                         **Sankey-specific:**
 
-                        * ``"sankeyTransitionPeriods"`` (list of lists): Years for sankey
-                          transitions (e.g. ``[[1985,1987],[2000,2002],[2020,2022]]``).
+                        * ``"sankeyTransitionPeriods"`` (list): The Sankey's periods, in order. Each is a year
+                          (``[1985, 2000, 2023]``) or a ``[start, end]`` range of years, whose most
+                          common class is charted (``[[1985, 1988], 2000, [2021, 2023]]``).
                         * ``"sankeyMinPercentage"`` (float, default 0.5): Min class % to
                           include in sankey.
 
@@ -1354,6 +1608,7 @@ class mapper:
                 }
             name (str): Descriptive name for map layer that will be shown on the map UI
             visible (bool, default True): Whether layer should be visible when map UI loads
+            opacity (float, optional): Initial opacity between 0 and 1. Same as ``viz["opacity"]``, which it overrides. Matches the argument order of the GEE Code Editor's ``Map.addLayer(eeObject, visParams, name, shown, opacity)``.
 
         >>> import geeViz.geeView as gv
         >>> Map = gv.Map
@@ -1365,6 +1620,33 @@ class mapper:
 
 
         """
+        # A string or a search result: work out what it is (as georest.view does)
+        from georest.view._inputs import classify as _classify
+        kind, value = _classify(image)
+        if kind == "esri":
+            viz = dict(viz)
+            if opacity is not None:
+                viz["opacity"] = opacity
+            time = viz.pop("time", None)
+            where = viz.pop("where", "1=1")
+            max_features = viz.pop("maxFeatures", None)
+            viz["visible"] = visible
+            return self.addEsriService(value, viz_params=viz, name=name, max_features=max_features, where=where,
+                                       time=time)
+        if kind == "xyz":
+            viz = dict(viz)
+            return self.addTileLayer(value, name=name or "Tile Layer", visible=visible,
+                                     opacity=opacity if opacity is not None else viz.get("opacity", 1.0),
+                                     max_zoom=viz.get("maxZoom", 20), legend=viz.get("classLegendDict"))
+        if kind == "geojson_url":
+            if self.skin == "original":
+                raise ValueError("GeoJSON by URL needs the geoView skin (Map.setSkin(\"geoview\")); or give the GeoJSON itself.")
+            image = {"geojsonUrl": value}
+        elif kind == "geojson":
+            image = value if isinstance(value, dict) else {"type": "FeatureCollection", "features": value}
+        elif kind == "asset":
+            image = self._ee_from_asset(value)
+
         if name == None:
             name = f"Layer {self.layerNumber}"
             self.layerNumber += 1
@@ -1372,6 +1654,8 @@ class mapper:
 
         # Make sure not to update viz dictionary elsewhere
         viz = dict(viz)
+        if opacity is not None:
+            viz["opacity"] = opacity
 
         # Handle reducer if ee object is given
         if "reducer" in viz.keys():
@@ -1394,20 +1678,9 @@ class mapper:
                     except Exception as e:  # Most likely it's already serialized
                         e = e
 
-        # Coerce sankeyTransitionPeriods from flat list to nested pairs
-        if "areaChartParams" in viz:
-            stp = viz["areaChartParams"].get("sankeyTransitionPeriods")
-            if stp and len(stp) > 0:
-                first = stp[0]
-                if isinstance(first, (list, tuple)):
-                    pass  # already nested pairs
-                elif isinstance(first, (int, float)):
-                    viz["areaChartParams"]["sankeyTransitionPeriods"] = [[y, y] for y in stp]
-                else:
-                    raise TypeError(
-                        f"sankeyTransitionPeriods entries must be lists (e.g. [[1985,1985],[2024,2024]]) "
-                        f"or ints (e.g. [1985, 2024]), got {type(first).__name__}"
-                    )
+        # Sankey transition periods as [start, end] pairs: a year, or a range
+        if "areaChartParams" in viz and viz["areaChartParams"].get("sankeyTransitionPeriods"):
+            viz["areaChartParams"]["sankeyTransitionPeriods"] = _transition_periods(viz["areaChartParams"]["sankeyTransitionPeriods"])
 
         # Get the id and populate dictionarye
         idDict = {}
@@ -1479,6 +1752,24 @@ class mapper:
 
         idDict["workloadTag"] = self._capture_workload_tag()
         self.idDictList.append(idDict)
+
+    @staticmethod
+    def _ee_from_asset(asset_id, collection_only=False):
+        """The Earth Engine object an asset id names: its image, image
+        collection or table (ValueError for anything else)."""
+        try:
+            t = ee.data.getAsset(asset_id).get("type")
+        except Exception as e:
+            raise ValueError("The Earth Engine asset {!r} could not be read: {}".format(asset_id, e)) from None
+        if t == "IMAGE_COLLECTION":
+            return ee.ImageCollection(asset_id)
+        if collection_only:
+            raise ValueError("{!r} is an Earth Engine {}: a time lapse needs an image collection.".format(asset_id, t))
+        if t == "IMAGE":
+            return ee.Image(asset_id)
+        if t in ("TABLE", "FEATURE_COLLECTION"):
+            return ee.FeatureCollection(asset_id)
+        raise ValueError("{!r} is an Earth Engine {}, not an image, image collection or table.".format(asset_id, t))
 
     ######################################################################
     # Function for adding an external XYZ tile service to the map
@@ -1680,6 +1971,136 @@ class mapper:
         self.idDictList.append(idDict)
 
     ######################################################################
+    # ArcGIS services on the geoView skin: drawn, queried, legended and charted
+    # in the browser (georest.view: js/plugins/esri.js). Python records the
+    # service and its options and fetches nothing. The original skin cannot
+    # draw a service itself, so it keeps esriLib's Python fetch, and so does
+    # a layer with a token: a token must never reach the page.
+    _ESRI_VIZ_KEYS = ("strokeColor", "fillColor", "fillOpacity", "strokeWeight", "strokeOpacity",
+                      "opacity", "canAreaChart", "chartField", "chartStatistic", "chartValueField",
+                      "legendTitle", "pointRadius", "areaChartParams")
+    _ESRI_OPT_KEYS = ("layers", "renderingRule", "mosaicRule", "bandIds", "outFields")
+
+    @staticmethod
+    def _esri_time_span(t):
+        """A time span [start, end] in milliseconds (UTC) for ``time=``: a year,
+        an ISO date, a date or datetime, or a (start, end) pair of any of those
+        (end inclusive: the whole year or day). None for None."""
+        import calendar as _cal
+
+        def ms(d):
+            return _cal.timegm(d.timetuple()) * 1000
+
+        def span(v):
+            if isinstance(v, datetime.datetime):
+                return ms(v), ms(v)
+            if isinstance(v, datetime.date):
+                d = datetime.datetime(v.year, v.month, v.day)
+                return ms(d), ms(d + datetime.timedelta(days=1)) - 1
+            s = str(v).strip()
+            if _re_mod.fullmatch(r"\d{4}", s):
+                y = int(s)
+                return ms(datetime.datetime(y, 1, 1)), ms(datetime.datetime(y + 1, 1, 1)) - 1
+            if _re_mod.fullmatch(r"\d{4}-\d{2}", s):
+                y, m = map(int, s.split("-"))
+                nxt = datetime.datetime(y + (m == 12), m % 12 + 1, 1)
+                return ms(datetime.datetime(y, m, 1)), ms(nxt) - 1
+            try:
+                d = datetime.datetime.fromisoformat(s)
+            except ValueError:
+                raise ValueError("time must be a year, an ISO date, a (start, end) pair or 'all'; got %r" % (v,))
+            if len(s) <= 10:
+                return span(d.date())
+            return ms(d), ms(d)
+
+        if t is None:
+            return None
+        if isinstance(t, (list, tuple)):
+            if len(t) != 2:
+                raise ValueError("time as a range is (start, end); got %r" % (t,))
+            return [span(t[0])[0], span(t[1])[1]]
+        return list(span(t))
+
+    @staticmethod
+    def _esri_default_name(url):
+        """A layer name from a service URL: the service, and its sublayer."""
+        path = url.split("/rest/services/", 1)[-1].strip("/")
+        parts = path.split("/")
+        for i, p in enumerate(parts):
+            if p in ("MapServer", "FeatureServer", "ImageServer"):
+                svc = parts[i - 1] if i else p
+                sub = parts[i + 1] if i + 1 < len(parts) else None
+                return "%s %s" % (svc, sub) if sub is not None else svc
+        return parts[-1] if parts else url
+
+    def _record_esri(self, method, url_or_result, kind, name=None, visible=True, viz_params=None,
+                     time=None, opts=None, call=None):
+        """Record a geoView Esri layer: one Map.addEsriLayer call in the run script."""
+        from geeViz import esriLib as _el
+        url = _el._resolve_url(url_or_result).rstrip("/")
+        viz_params = dict(viz_params or {})
+        js_viz = {k: viz_params[k] for k in self._ESRI_VIZ_KEYS if k in viz_params}
+        esri = {k: viz_params[k] for k in self._ESRI_OPT_KEYS if k in viz_params}
+        if viz_params.get("reducer") is not None and "mosaicRule" not in esri:
+            from georest.view._inputs import mosaic_rule as _mosaic_rule
+            esri["mosaicRule"] = _mosaic_rule(viz_params["reducer"])
+        esri.update({k: v for k, v in (opts or {}).items() if v is not None})
+        if isinstance(time, str) and time.strip().lower() == "all":
+            if _re_mod.search(r"/FeatureServer(/\d+)?$", url, _re_mod.I):
+                raise ValueError(
+                    "%s is a feature layer: a timelapse of its features is not supported yet. "
+                    "Add it with time= for one period." % (name or self._esri_default_name(url)))
+            js_viz["timelapse"] = True
+        elif time is not None:
+            esri["time"] = self._esri_time_span(time)
+        if kind:
+            js_viz["esriKind"] = kind
+        js_viz["esri"] = esri
+        if "visible" in viz_params and visible is None:
+            visible = viz_params["visible"]
+        visible = True if visible is None else bool(visible)
+        name = name or self._esri_default_name(url)
+        idDict = {
+            "_is_esri": True,
+            "objectName": "Map",
+            "function": "addEsriLayer",
+            "name": name,
+            "visible": str(visible).lower(),
+            "url": url,
+            "item": "",
+            "viz": json.dumps(js_viz),
+            # how to fetch it in Python, if the map is shown in the original skin
+            "_esri_method": method,
+            "_esri_call": (url_or_result, dict(call or {}, name=name)),
+        }
+        print("Adding layer: " + name)
+        self.idDictList.append(idDict)
+
+    def _esri_in_python(self, token):
+        """True when this layer must be fetched in Python (esriLib)."""
+        return bool(token) or self.skin == "original"
+
+    def _esri_expanded(self):
+        """The layer list with each recorded Esri layer fetched through esriLib
+        (for the original skin, which cannot draw a service in the page)."""
+        from geeViz import esriLib as _el
+        out = []
+        for d in list(self.idDictList):
+            if not d.get("_is_esri"):
+                out.append(d)
+                continue
+            print("Fetching %s in Python: the original skin cannot draw ArcGIS services in the page" % d["name"])
+            saved = self.idDictList
+            self.idDictList = []
+            try:
+                url_or_result, kw = d["_esri_call"]
+                getattr(_el, d["_esri_method"])(url_or_result, **dict(kw, target_map=self))
+                out.extend(self.idDictList)
+            finally:
+                self.idDictList = saved
+        return out
+
+    ######################################################################
     # Pass-through wrappers so ``Map.addEsri*`` mirrors ``esriLib.addEsri*``.
     # Ergonomic win: the agent already uses ``Map.addLayer`` /
     # ``Map.addTileLayer`` — having the ArcGIS helpers on the same object
@@ -1687,48 +2108,240 @@ class mapper:
     # "how do I put a layer on the map" surface. The heavy lifting stays
     # in ``esriLib`` (URL parsing, portal search, metadata preflight,
     # feature count guardrails); this just delegates.
-    def addEsriImageService(self, url_or_result, viz_params=None, name=None, token=None):
-        """See ``geeViz.esriLib.addEsriImageService``. Delegates."""
+    def addEsriImageService(self, url_or_result, viz_params=None, name=None, token=None, time=None):
+        """Add an ArcGIS Image Service to this map.
+
+        A cached service (its metadata reports ``tileInfo``) is drawn as
+        tiles. An uncached one (most, including every NAIP service on
+        IIPP) has no tiles, so it is drawn through ``/exportImage``,
+        re-rendered for the viewport on each pan and zoom.
+
+        Args:
+            url_or_result (str or dict): ``.../ImageServer`` URL, or a
+                ``georest.esri.portal.searchPortal`` result dict.
+            viz_params (dict, optional): ``visible`` (bool) always;
+                ``opacity`` (float) and ``max_zoom`` (int) apply to a cached
+                service only and are ignored on the ``/exportImage`` path.
+            name (str, optional): Layer name. Defaults to the service name.
+            token (str, optional): ArcGIS token for secured services. A
+                layer with a token is fetched in Python (the token never
+                reaches the page).
+            time (optional): For a time-enabled service: a year, an ISO
+                date, a ``(start, end)`` pair, or ``"all"`` to play every
+                time step as a timelapse (geoView skin).
+
+        On the geoView skin the service is drawn, queried and charted in the
+        browser, and Python fetches nothing; ``viz_params`` may also hold
+        ``renderingRule``, ``mosaicRule``, ``bandIds`` and ``canAreaChart``.
+
+        Example::
+
+            Map.addEsriImageService(
+                "https://naip.services.arcgis.com/.../ImageServer",
+                name="NAIP")
+        """
+        if not self._esri_in_python(token):
+            return self._record_esri("addEsriImageService", url_or_result, "esri.image", name=name,
+                                     visible=None, viz_params=viz_params, time=time,
+                                     call={"viz_params": viz_params})
         from geeViz import esriLib as _el
         # LOCAL PATCH (2026-08-28): pass self, or the layer lands on gv.Map.
         return _el.addEsriImageService(url_or_result, viz_params=viz_params, name=name, token=token, target_map=self)
 
     def addEsriMapService(self, url_or_result, name=None, token=None, viz_params=None,
-                          visible=None):
-        """See ``geeViz.esriLib.addEsriMapService``. Delegates. If the
-        service is dynamic (non-cached), esriLib now falls back to
-        ``Map.addDynamicMapService`` internally instead of raising."""
+                          visible=None, time=None):
+        """Add an ArcGIS Map Service to this map.
+
+        A cached service is drawn as tiles. A dynamic one (FEMA NFHL, most
+        authoritative government services) is drawn through ``/export``
+        with ``Map.addDynamicMapService``, keeping the server's own
+        symbology. For the features themselves, use
+        ``Map.addEsriFeatureService`` on a sub-layer (``.../MapServer/<n>``).
+
+        Args:
+            url_or_result (str or dict): ``.../MapServer`` URL, or a
+                ``georest.esri.portal.searchPortal`` result dict.
+            name (str, optional): Layer name. Pass one: the default is the
+                service name for a dynamic service but the last URL segment
+                for a cached one.
+            token (str, optional): ArcGIS token for secured services.
+            viz_params (dict, optional): ``visible`` always; ``opacity`` and
+                ``max_zoom`` apply to a cached service only.
+            visible (bool, optional): Whether the layer starts visible.
+            time (optional): For a time-enabled service: a year, an ISO
+                date, a ``(start, end)`` pair, or ``"all"`` for a timelapse
+                (geoView skin).
+
+        On the geoView skin the service is drawn, queried and legended in the
+        browser (``identify`` and ``/legend``), and Python fetches nothing;
+        ``viz_params["layers"]`` picks sublayers (``"show:28"``).
+
+        Example::
+
+            Map.addEsriMapService(
+                "https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer",
+                name="FEMA flood hazard")
+        """
+        if not self._esri_in_python(token):
+            return self._record_esri("addEsriMapService", url_or_result, "esri.map", name=name,
+                                     visible=visible, viz_params=viz_params, time=time,
+                                     call={"viz_params": viz_params, "visible": visible})
         from geeViz import esriLib as _el
         # LOCAL PATCH (2026-08-28): pass self, or the layer lands on gv.Map.
         return _el.addEsriMapService(url_or_result, name=name, token=token, viz_params=viz_params, target_map=self, visible=visible)
 
     def addEsriFeatureService(self, url_or_result, viz_params=None, name=None,
-                              max_features=1000, where="1=1", token=None,
-                              bbox=None, simplify="auto", max_layer_mb=None):
-        """See ``geeViz.esriLib.addEsriFeatureService``. Delegates."""
+                              max_features=None, where="1=1", token=None,
+                              bbox=None, simplify="auto", max_layer_mb=None, time=None):
+        """Fetch an ArcGIS Feature Service layer and add it to this map as vectors.
+
+        Counts the matching features first (with the same ``where`` and
+        ``bbox`` as the fetch), then fetches them as GeoJSON in WGS84.
+
+        Args:
+            url_or_result (str or dict): ``.../FeatureServer/<n>`` or
+                ``.../MapServer/<n>`` layer URL (a ``FeatureServer`` root
+                gets ``/0``), or a ``georest.esri.portal.searchPortal``
+                result dict.
+            viz_params (dict, optional): ``Map.addLayer`` vector viz keys
+                (``strokeColor``, ``fillColor``, ``strokeWidth``,
+                ``opacity``...).
+            name (str, optional): Layer name. Defaults to the URL's last
+                segment.
+            max_features (int, optional): If more features than this match,
+                ``ValueError`` names the count; narrow ``where`` or ``bbox``
+                rather than raising it far. Default 1000. A service also
+                sends at most its own ``maxRecordCount`` per request: past
+                that the layer is partial and the printed line says how many
+                features are missing.
+            where (str, optional): SQL WHERE clause, evaluated by the
+                service. Field names must be the layer's own (read them with
+                ``georest.esri.portal.getServiceMetadata(url)["fields"]``).
+                Default ``"1=1"``.
+            token (str, optional): ArcGIS token for secured services.
+            bbox (str, list or tuple, optional): ``"xmin,ymin,xmax,ymax"``
+                in WGS84 degrees, or the four numbers as a list.
+            simplify (str, bool or float, optional): ``"auto"`` (default)
+                asks the service for geometry generalized to about 5 m, then
+                simplifies further only if the layer is over
+                ``max_layer_mb``. A number is a fixed tolerance in meters;
+                ``False`` keeps exact geometry.
+            max_layer_mb (float, optional): Size budget for this layer in the
+                map page, used by ``simplify="auto"``. Default 8 MB.
+            time (optional): For a time-enabled layer: a year, an ISO date
+                or a ``(start, end)`` pair; only features in that time are
+                drawn (geoView skin).
+
+        Raises:
+            ValueError: If more than ``max_features`` features match.
+            ConnectionError: If the service URL is unreachable.
+
+        Example::
+
+            Map.addEsriFeatureService(
+                "https://services.arcgis.com/.../FeatureServer/0",
+                where="FIRE_YEAR = 2024 AND GIS_ACRES > 1000",
+                name="Large 2024 fires",
+                viz_params={"strokeColor": "D9381E"})
+
+        For the features as an ``ee.FeatureCollection`` (to filter, join or
+        reduce in Earth Engine), use
+        ``georest.esri.services.queryFeatureService`` and wrap the GeoJSON.
+
+        On the geoView skin the features are fetched by the browser for the
+        view as it moves and drawn with the service's own renderer (style
+        keys in ``viz_params`` replace it); Python fetches nothing. There
+        ``max_features`` caps the features drawn per map tile (default
+        2000; the layer row says when a tile in view is capped),
+        ``simplify`` generalizes for the zoom (``False`` for exact geometry,
+        or a tolerance in meters), and ``max_layer_mb`` caps how much of
+        the layer the viewer keeps (default 64 MB; tiles used longest ago
+        are dropped first). ``time`` filters a time-enabled layer.
+        """
+        if not self._esri_in_python(token):
+            if isinstance(bbox, str):
+                bbox = [float(v) for v in bbox.split(",")]
+            opts = {
+                "where": None if where in (None, "", "1=1") else where,
+                "bbox": list(bbox) if bbox is not None else None,
+                "maxFeatures": max_features,
+                "simplify": None if simplify == "auto" else simplify,
+                "maxLayerMB": max_layer_mb,
+            }
+            return self._record_esri("addEsriFeatureService", url_or_result, "esri.feature", name=name,
+                                     visible=None, viz_params=viz_params, time=time, opts=opts,
+                                     call={"viz_params": viz_params, "max_features": max_features or 1000,
+                                           "where": where, "bbox": bbox, "simplify": simplify,
+                                           "max_layer_mb": max_layer_mb})
         from geeViz import esriLib as _el
         # LOCAL PATCH (2026-08-28): pass self, or the layer lands on gv.Map.
         return _el.addEsriFeatureService(url_or_result, viz_params=viz_params, name=name,
-                                          max_features=max_features, where=where, token=token,
+                                          max_features=max_features or 1000, where=where, token=token,
                                           target_map=self, bbox=bbox,
                                           simplify=simplify, max_layer_mb=max_layer_mb)
 
     def addEsriService(self, url_or_result, viz_params=None, name=None, token=None,
-                       max_features=1000, where="1=1", bbox=None, simplify="auto"):
-        """See ``geeViz.esriLib.addEsriService``. Auto-detects the
-        service type from URL / metadata and delegates to the right
-        add-helper."""
+                       max_features=None, where="1=1", bbox=None, simplify="auto", time=None):
+        """Add any ArcGIS service to this map, choosing the method by its type.
+
+        Reads the type from the URL (or the service metadata) and calls
+        ``Map.addEsriImageService``, ``Map.addEsriFeatureService`` or
+        ``Map.addEsriMapService``. A ``.../MapServer/<n>`` sub-layer URL
+        counts as a Map Service; for its features, call
+        ``Map.addEsriFeatureService`` on it directly.
+
+        Args:
+            url_or_result (str or dict): Service URL, or a
+                ``georest.esri.portal.searchPortal`` result dict.
+            viz_params (dict, optional): Passed to the chosen method.
+            name (str, optional): Layer name.
+            token (str, optional): ArcGIS token for secured services.
+            max_features (int, optional): Feature Services only; see
+                ``Map.addEsriFeatureService``.
+            where (str, optional): Feature Services only: SQL WHERE clause.
+            bbox (str, optional): Feature Services only:
+                ``"xmin,ymin,xmax,ymax"`` in WGS84 degrees.
+            simplify (optional): Feature Services only; see
+                ``Map.addEsriFeatureService``.
+            time (optional): A year, an ISO date, a ``(start, end)`` pair,
+                or ``"all"`` for a timelapse of a time-enabled service
+                (geoView skin); see ``Map.addEsriImageService``.
+
+        Raises:
+            ValueError: If the service type cannot be determined.
+
+        Example::
+
+            from georest.esri import portal
+            for r in portal.searchPortal("naip", limit=3):
+                Map.addEsriService(r)
+        """
+        if not self._esri_in_python(token):
+            from geeViz import esriLib as _el
+            u = _el._resolve_url(url_or_result).rstrip("/")
+            if u.lower().endswith("imageserver"):
+                return self.addEsriImageService(url_or_result, viz_params=viz_params, name=name, time=time)
+            if _re_mod.search(r"/(FeatureServer|MapServer)/\d+$", u) or u.lower().endswith("featureserver"):
+                return self.addEsriFeatureService(url_or_result, viz_params=viz_params, name=name,
+                                                  max_features=max_features, where=where, bbox=bbox,
+                                                  simplify=simplify, time=time)
+            return self.addEsriMapService(url_or_result, name=name, viz_params=viz_params, time=time)
         from geeViz import esriLib as _el
         # LOCAL PATCH (2026-08-28): pass self, or the layer lands on gv.Map.
         return _el.addEsriService(url_or_result, viz_params=viz_params, name=name, token=token,
-                                   max_features=max_features, where=where, target_map=self,
+                                   max_features=max_features or 1000, where=where, target_map=self,
                                    bbox=bbox, simplify=simplify)
 
     ######################################################################
     # Function for adding a layer to the map
-    def addTimeLapse(self, image: ee.ImageCollection, viz: dict = {}, name: str | None = None, visible: bool = True):
+    def addTimeLapse(self, image: ee.ImageCollection | str, viz: dict = {}, name: str | None = None, visible: bool = True):
         """
-        Adds GEE ImageCollection object to the mapper object that will then be added as an interactive time lapse in the map user interface with a `view` call.
+        Adds a time lapse (one frame per time step) to the mapper object that will then be added as an interactive time lapse in the map user interface with a `view` call.
+
+        ``image`` is an ``ee.ImageCollection``, an image collection asset id, or a time-enabled ArcGIS image or
+        map service URL (geoView skin). For an ArcGIS image service, ``viz["reducer"]`` (``"first"``, ``"last"``,
+        ``"min"``, ``"max"``, ``"mean"``, ``"sum"``, ``"blend"``, or the matching ``ee.Reducer``) combines the
+        rasters within each time step.
 
         Args:
             image (ImageCollection): ee ImageCollecion object to add to the map UI.
@@ -1819,8 +2432,9 @@ class mapper:
 
                         **Sankey-specific:**
 
-                        * ``"sankeyTransitionPeriods"`` (list of lists): Years for sankey
-                          transitions (e.g. ``[[1985,1987],[2000,2002],[2020,2022]]``).
+                        * ``"sankeyTransitionPeriods"`` (list): The Sankey's periods, in order. Each is a year
+                          (``[1985, 2000, 2023]``) or a ``[start, end]`` range of years, whose most
+                          common class is charted (``[[1985, 1988], 2000, [2021, 2023]]``).
                         * ``"sankeyMinPercentage"`` (float, default 0.5): Min class % to
                           include in sankey.
 
@@ -1890,6 +2504,24 @@ class mapper:
 
 
         """
+        if isinstance(image, str):
+            from georest.view._inputs import classify as _classify
+            kind, value = _classify(image)
+            if kind == "asset":
+                image = self._ee_from_asset(value, collection_only=True)
+            elif kind == "esri":
+                image = value
+            else:
+                raise ValueError("addTimeLapse takes an ee.ImageCollection, an image collection asset id, or a "
+                                 "time-enabled ArcGIS service URL; got {!r}.".format(image))
+        if isinstance(image, str) and "/rest/services/" in image:
+            # a time-enabled ArcGIS service: one frame per time step (geoView skin)
+            if self.skin == "original":
+                raise NotImplementedError("A timelapse of an ArcGIS service needs the geoView skin: Map.setSkin(\"geoview\")")
+            kind = "esri.image" if image.rstrip("/").lower().endswith("imageserver") else "esri.map"
+            method = "addEsriImageService" if kind == "esri.image" else "addEsriMapService"
+            return self._record_esri(method, image, kind, name=name, visible=visible, viz_params=viz,
+                                     time="all", call={"viz_params": viz})
         if _is_wind_timelapse_viz(viz):
             print("Wind viz keys given to addTimeLapse; drawing it with addWindTimeLapse")
             from geeViz.weather import addWindTimeLapse as _addWindTimeLapse
@@ -1921,20 +2553,9 @@ class mapper:
                         viz["areaChartParams"]["reducer"] = eval(viz["areaChartParams"]["reducer"]).serialize()
                     except Exception as e:  # Most likely it's already serialized
                         e = e
-        # Coerce sankeyTransitionPeriods from flat list to nested pairs
-        if "areaChartParams" in viz:
-            stp = viz["areaChartParams"].get("sankeyTransitionPeriods")
-            if stp and len(stp) > 0:
-                first = stp[0]
-                if isinstance(first, (list, tuple)):
-                    pass  # already nested pairs
-                elif isinstance(first, (int, float)):
-                    viz["areaChartParams"]["sankeyTransitionPeriods"] = [[y, y] for y in stp]
-                else:
-                    raise TypeError(
-                        f"sankeyTransitionPeriods entries must be lists (e.g. [[1985,1985],[2024,2024]]) "
-                        f"or ints (e.g. [1985, 2024]), got {type(first).__name__}"
-                    )
+        # Sankey transition periods as [start, end] pairs: a year, or a range
+        if "areaChartParams" in viz and viz["areaChartParams"].get("sankeyTransitionPeriods"):
+            viz["areaChartParams"]["sankeyTransitionPeriods"] = _transition_periods(viz["areaChartParams"]["sankeyTransitionPeriods"])
 
         viz["layerType"] = "ImageCollection"
         # Get the id and populate dictionary
@@ -2084,6 +2705,93 @@ class mapper:
     # Build the per-session runGeeViz JavaScript body from the mapper's
     # state. Written by `view()` to `geeView/src/gee/gee-run/<name>.js`,
     # which `index.html` already references via a normal `<script src>`.
+    def _default_workload_tag(self):
+        """The Earth Engine workload tag geeViz has set for this session ("" for none)."""
+        _py_default = ""
+        try:
+            import ee.data as _ee_data
+            _state = _ee_data._get_state().workload_tag
+            _py_default = (_state._default or "").strip()
+        except Exception:
+            return ""
+        if not _EE_API_UPSTREAM:
+            try:
+                _py_cur = (_state._tag or "").strip()
+                if _py_cur and _py_cur != _py_default:
+                    _py_default = _py_cur
+            except Exception:
+                pass
+        return _py_default
+
+    def _build_document(self, tenant: str = ""):
+        """This map as a georest.view map document (the geoView skin): each
+        recorded layer as a typed layer, each map command as data."""
+        from urllib.parse import quote as _q, parse_qs as _pq
+        from georest.view._document import add_layer as _add, new_document, validate
+        doc = new_document()
+        doc["brand"] = {"name": "geeViz ", "accent": "geoView", "logo": "geeviz"}  # read as "geeViz geoView"
+        doc["ee"] = {
+            "authProxyAPIURL": ("/ee-api/t/" + _q(tenant, safe="")) if tenant else None,
+            "workloadTag": self._default_workload_tag(),
+        }
+        _ee_types = {"geeImageCollection": "ee.imageCollection", "geeVectorImage": "ee.vectorImage", "geeVector": "ee.vector"}
+        for d in self.idDictList:
+            name = d.get("name")
+            visible = str(d.get("visible", "true")).lower() == "true"
+            wt = "" if _EE_API_UPSTREAM else d.get("workloadTag", "")
+            if d.get("_is_esri"):
+                viz = json.loads(d["viz"])
+                options = viz.pop("esri", {})
+                kind = viz.pop("esriKind", None)
+                timelapse = viz.pop("timelapse", False)
+                if timelapse and kind:
+                    viz["esriKind"] = kind
+                _add(doc, "esri.timelapse" if timelapse else (kind or "esri.map"), {"url": d["url"], "options": options},
+                     viz=viz, name=name, visible=visible)
+            elif d.get("_is_dynamic_esri"):
+                base = d.get("_dyn_base_url_1", "")
+                if "token=" in d.get("_dyn_ending_1", ""):
+                    raise ValueError("A dynamic map service with a token cannot be drawn in the geoView skin yet: "
+                                     "use Map.addEsriMapService(url, token=...).")
+                url = _re_cmd.split(r"/export(?:Image)?\?", base)[0]
+                layers = (_pq(base.split("?", 1)[1]).get("layers") or [""])[0] if "?" in base else ""
+                _add(doc, "esri.map", {"url": url, "options": {"layers": layers} if layers else {}},
+                     name=name, visible=visible)
+            elif d.get("_is_tile_url"):
+                viz = json.loads(d["viz"])
+                viz.pop("layerType", None)
+                viz.pop("opacity", None)
+                max_zoom = viz.pop("maxZoom", d.get("_tile_max_zoom", 20))
+                _add(doc, "xyz", {"url": d["_tile_url_template"], "maxZoom": int(max_zoom)}, viz=viz, name=name,
+                     visible=visible, opacity=d.get("_tile_opacity"))
+            else:
+                viz = json.loads(d["viz"]) if isinstance(d.get("viz"), str) else dict(d.get("viz") or {})
+                item = d.get("item")
+                item = json.loads(item) if isinstance(item, str) else item
+                fn, obj = d.get("function"), d.get("objectName")
+                if obj == "areaChart":
+                    t, source = "ee.areaChart", {"serialized": item}
+                elif fn == "addSerializedTimeLapse":
+                    t, source = "ee.timelapse", {"serialized": item}
+                elif fn == "addSerializedSelectLayer":
+                    t, source = "ee.select", {"serialized": item}
+                elif fn == "addSerializedLayer":
+                    t, source = _ee_types.get(viz.get("layerType"), "ee.image"), {"serialized": item}
+                elif fn == "addLayer" and viz.get("layerType") == "geoJSONVector":
+                    viz.pop("layerType", None)
+                    by_url = isinstance(item, dict) and set(item) == {"geojsonUrl"}
+                    t, source = "geojson", ({"url": item["geojsonUrl"]} if by_url else {"geojson": item})
+                else:
+                    raise ValueError("Cannot put the layer {!r} ({}) in a map document".format(name, fn))
+                if wt and t.startswith("ee."):
+                    viz["workloadTag"] = wt
+                _add(doc, t, source, viz=viz, name=name, visible=visible)
+        doc["commands"] = [_command_to_data(c) for c in self.mapCommandList]
+        doc["commands"].append(["setGlobal", "queryWindowMode", self.queryWindowMode])
+        if self.turnOffLayersWhenTimeLapseIsOn is not None:
+            doc["commands"].append(["setProperty", "turnOffLayersWhenTimeLapseIsOn", bool(self.turnOffLayersWhenTimeLapseIsOn)])
+        return validate(doc)
+
     def _build_run_js(self, tenant: str = ""):
         # Optional tenant header — runs IMMEDIATELY at script load, before
         # ``eeInit()`` (which is deferred behind a Google Maps load).
@@ -2103,6 +2811,13 @@ class mapper:
                 f"'/ee-api/t/{t_enc}';}}catch(e){{}}"
             )
         lines = prefix + "var layerLoadErrorMessages=[];showMessage('Loading',staticTemplates.loadingModal[mode]);function runGeeViz(){"
+        # geoView loads Earth Engine only when a map needs it, after this
+        # script has run, so the script cannot call ``ee.data`` itself: a
+        # call made before Earth Engine loads is lost. Its tags travel as
+        # data instead: the default through Map.setDefaultWorkloadTag, each
+        # layer's in its viz (``workloadTag``), applied by the viewer when it
+        # signs in and around each layer's Earth Engine requests.
+        geoview = self.skin == "geoview"
         # If the Python side has a DEFAULT workload tag installed (via
         # ``ee.data.setDefaultWorkloadTag`` — including the sensible
         # one eeCreds installs at proxy start, ``geeviz__<tenant>``),
@@ -2112,13 +2827,7 @@ class mapper:
         # actual DEFAULT, not ``getWorkloadTag()`` — which returns the
         # CURRENT tag (typically whatever the user last set) and would
         # install the wrong value as the browser fallback.
-        _py_default = ""
-        try:
-            import ee.data as _ee_data
-            _state = _ee_data._get_state().workload_tag
-            _py_default = (_state._default or "").strip()
-        except Exception:
-            _py_default = ""
+        _py_default = self._default_workload_tag()
         # Prefer the CURRENT tag when it's set and differs from the
         # installed default. Rationale: in an agent context, each tool
         # call scopes a per-user attribution tag via
@@ -2146,14 +2855,12 @@ class mapper:
         # sharing one except with the ``_default`` read above meant a
         # failure here discarded an already-valid default and silently
         # untagged every post-load call.
-        if not _EE_API_UPSTREAM:
-            try:
-                _py_cur = (_state._tag or "").strip()
-                if _py_cur and _py_cur != _py_default:
-                    _py_default = _py_cur
-            except Exception:
-                pass
-        if _py_default:
+        if geoview:
+            # Guarded: the original viewer's Map has no such method, and this
+            # script also reaches it (Map.view() rewrites the shared
+            # runGeeViz.js; a saved map can be refreshed into the original skin).
+            lines += "try{Map.setDefaultWorkloadTag(" + _js_str(_py_default) + ");}catch(e){}"
+        elif _py_default:
             lines += "try{ee.data.setDefaultWorkloadTag(" + _js_str(_py_default) + ");}catch(e){}"
         else:
             # No Python-side default to push. Explicitly clear the JS
@@ -2169,8 +2876,12 @@ class mapper:
         # (no arg) resets CURRENT back to whichever default is now in
         # effect — the Python one we just pushed, or the empty string
         # we just installed above. Either way, no ``viewer-exports``.
-        lines += "try{ee.data.resetWorkloadTag();}catch(e){}"
-        for idDict in self.idDictList:
+        if not geoview:
+            lines += "try{ee.data.resetWorkloadTag();}catch(e){}"
+        # The original skin cannot draw an ArcGIS service in the page: fetch
+        # recorded Esri layers in Python now.
+        _id_dicts = self.idDictList if geoview else self._esri_expanded()
+        for idDict in _id_dicts:
             # Per-layer workload tag replay. If addLayer was called under
             # eeCreds.setWorkloadTag(<X>), emit an SDK setter here so the
             # subsequent addSerializedLayer's synchronous getMapId call
@@ -2189,10 +2900,25 @@ class mapper:
             # Standalone geeViz keeps emitting it — with no proxy to
             # substitute one, this IS the only tagging mechanism.
             _wt = "" if _EE_API_UPSTREAM else idDict.get("workloadTag", "")
-            if _wt:
+            if geoview:
+                pass  # the tag goes in the viz, below
+            elif _wt:
                 lines += "try{ee.data.setWorkloadTag(" + _js_str(_wt) + ");}catch(e){}"
             else:
                 lines += "try{ee.data.resetWorkloadTag();}catch(e){}"
+            if idDict.get("_is_esri"):
+                # An ArcGIS service drawn in the browser (geoView's Esri plug-in).
+                lines += (
+                    'try{{Map.addEsriLayer({url},{viz},{name},{visible});}}'
+                    'catch(e){{layerLoadErrorMessages.push('
+                    '"ArcGIS layer \\""+{name}+"\\" failed: "+e.message);}}'
+                ).format(
+                    url=_js_str(idDict["url"]),
+                    viz=idDict["viz"],
+                    name=_js_str(idDict["name"]),
+                    visible=str(idDict["visible"]).lower(),
+                )
+                continue
             if idDict.get("_is_dynamic_esri"):
                 # Dynamic (non-cached) ArcGIS MapServer / ImageServer
                 # overlay, re-exported for the viewport on each pan/zoom.
@@ -2258,11 +2984,14 @@ class mapper:
                 )
                 continue
 
+            viz_js = idDict["viz"]
+            if geoview and _wt:
+                viz_js = json.dumps({**json.loads(viz_js), "workloadTag": _wt}, sort_keys=False)
             lines += "{}.{}({},{},{},{});".format(
                 idDict["objectName"],
                 idDict["function"],
                 idDict["item"],
-                idDict["viz"],
+                viz_js,
                 _js_str(idDict["name"]),
                 str(idDict["visible"]).lower(),
             )
@@ -2273,15 +3002,18 @@ class mapper:
         # rather than inheriting the last layer's tag. Notably: never
         # falls back to the JS viewer's built-in
         # ``${mode}---viewer-exports`` — that was overridden at eeInit.
-        lines += "try{ee.data.resetWorkloadTag();}catch(e){}"
+        if not geoview:
+            lines += "try{ee.data.resetWorkloadTag();}catch(e){}"
         lines += 'if(layerLoadErrorMessages.length>0){showMessage("Map.addLayer Error List",layerLoadErrorMessages.join("<br>"));};'
         lines += "setTimeout(function(){if(layerLoadErrorMessages.length===0){$('#close-modal-button').click();}}, 2500);"
         for mapCommand in self.mapCommandList:
             lines += mapCommand + ";"
         lines += 'queryWindowMode = "{}";'.format(self.queryWindowMode)
-        lines += "Map.turnOffLayersWhenTimeLapseIsOn = {};".format(
-            str(self.turnOffLayersWhenTimeLapseIsOn).lower()
-        )
+        # Written only when set: otherwise each skin keeps its own default (the
+        # original turns other layers off; geoView stacks a time lapse in list
+        # order and leaves them on), and the run script stays the same for both.
+        if self.turnOffLayersWhenTimeLapseIsOn is not None:
+            lines += "Map.turnOffLayersWhenTimeLapseIsOn = {};".format(str(bool(self.turnOffLayersWhenTimeLapseIsOn)).lower())
         lines+=f"localStorage['showToolTipModal-geeViz']={str(self.showToolTipModal).lower()};"
         lines += "};"
         # item/viz are JSON and already valid JS, but text inside them (a
@@ -2311,6 +3043,22 @@ class mapper:
                 self.accessTokenCreationTime = int(datetime.datetime.now().timestamp() * 1000)
             else:
                 self.accessTokenCreationTime = None
+
+    def setSkin(self, name: str) -> None:
+        """Choose the viewer page: ``"original"`` or ``"geoview"``.
+
+        Affects :meth:`view`, :meth:`export_html` and :meth:`testView`.
+        The default comes from the ``GEEVIZ_SKIN`` environment variable
+        when it names a valid skin, else ``"geoview"`` (``DEFAULT_SKIN``).
+
+        Args:
+            name (str): One of ``SKINS``, in any case. ``"delta"``, geoView's
+                name while it was built, still works and means ``"geoview"``.
+
+        Raises:
+            ValueError: If ``name`` is not a known skin.
+        """
+        self.skin = _resolve_skin(name)
 
     ######################################################################
     # Standalone HTML export for embedding in chat UIs / cloud-hosted viewers
@@ -2368,63 +3116,10 @@ class mapper:
 
         run_js = self._build_run_js()
 
-        with open(template, "r", encoding="utf-8") as f:
-            html = f.read()
-
-        # The template hard-codes geeViz's own Google Maps key, which is
-        # HTTP-referrer-restricted to geeViz's domains (plus localhost -
-        # which is why every local test passes and every OTHER deployment
-        # fails with RefererNotAllowedMapError and a blank grey map). A
-        # deployment supplies its own BROWSER key - referrer-restricted to
-        # its sites - in GOOGLE_MAPS_BROWSER_KEY, and it is stamped in here.
-        #
-        # Never GOOGLE_MAPS_PLATFORM_API_KEY: that is the server's key for
-        # geocoding, Places, Routes and the rest, with no referrer
-        # restriction (it is called from the server, so it cannot have
-        # one). This page is served to browsers, shared and downloaded, so
-        # anything stamped into it is public. It stamped the server key
-        # from 2026-09-11 until this was changed.
-        _maps_key = os.environ.get("GOOGLE_MAPS_BROWSER_KEY", "").strip()
-        if _maps_key:
-            import re as _re_key  # self-contained: geeView has no module-level re
-            html = _re_key.sub(
-                r"(maps\.googleapis\.com/maps/api/js\?key=)AIza[\w-]+",
-                r"\g<1>" + _maps_key, html)
-
-        # Inject <base href> so any RELATIVE URLs the geeView JS injects at
-        # runtime (icons, palette images, etc.) resolve to the asset base
-        # rather than to the current page's path. Absolute URLs are unaffected.
-        base_tag = '<base href="' + asset_base.rstrip("/") + '/">\n    '
-        html = html.replace("<head>", "<head>\n    " + base_tag, 1)
-
-        # Rewrite ./src/... references to absolute under asset_base.
-        # Order matters: the inline runGeeViz must replace the script src first.
-        html = html.replace(
-            '<script type="text/javascript" src="./src/gee/gee-run/runGeeViz.js"></script>',
-            (
-                # Auth bootstrap — runs after lcms-viewer.min.js initializes
-                # urlParams, before runGeeViz triggers Map.addLayer.
-                # Either path works at runtime:
-                #   * accessToken set + non-"None" → viewer uses token directly
-                #     (legacy ``__GEEVIZ_TOKEN__`` substitution path).
-                #   * accessToken == "None" / null → viewer falls through to
-                #     ``urlParams.geeAuthProxyURL``, which routes EE API calls
-                #     through the agent's ``/ee-api`` proxy. Agent injects the
-                #     SA bearer token server-side; no EE token in the browser.
-                "<script>(function(){"
-                "  if(typeof urlParams==='undefined'){window.urlParams={};}"
-                "  urlParams.accessToken='" + token_placeholder + "';"
-                "  urlParams.accessTokenCreationTime=" + token_time_placeholder + ";"
-                "  urlParams.projectID='" + project_placeholder + "';"
-                "  urlParams.geeAuthProxyURL='" + auth_proxy_placeholder + "';"
-                "})();</script>\n"
-                # Inlined per-export runGeeViz JS
-                "<script>" + run_js + "</script>"
-            ),
-        )
-        # Now rewrite the rest of the ./src/ asset paths
-        html = html.replace('href="./src/', 'href="' + asset_base + '/src/')
-        html = html.replace('src="./src/', 'src="' + asset_base + '/src/')
+        html = _export_page(run_js, self.skin, asset_base, token_placeholder,
+                            token_time_placeholder, project_placeholder,
+                            auth_proxy_placeholder,
+                            doc=self._build_document() if self.skin == "geoview" else None)
 
         # Refuse a page that can never be delivered. Checked here, before
         # the write, so an oversized map fails as an error the caller sees
@@ -2491,6 +3186,9 @@ class mapper:
         ``open_browser=False``), the other opens instead. Both can be
         set to ``True`` to get both.
 
+        The page opened follows the skin (``Map.setSkin``). The viewer URL
+        is kept on ``Map.view_url`` (``testView`` screenshots it).
+
         Args:
             open_browser (bool | None): Open in the default browser.
                 Default ``None`` (auto: ``True`` outside notebooks,
@@ -2512,6 +3210,7 @@ class mapper:
             "open_iframe": open_iframe,
             "iframe_height": iframe_height,
         }
+        self.view_url = None
 
         # Auto-enable inspector if no turnOn commands have been set.
         if not any("turnOn" in c for c in self.mapCommandList):
@@ -2624,6 +3323,14 @@ class mapper:
         self.ee_run = os.path.join(ee_run_dir, "{}.js".format(self.ee_run_name))
         with open(self.ee_run, "w", encoding="utf-8") as f:
             f.write(run_js)
+        run_param = ""
+        if self.skin == "geoview":
+            # the map as a document (georest.view), beside the run scripts; the
+            # page (/geoview/geoview.html) reads it by a path relative to itself,
+            # so it also works behind a path prefix (Workbench's /proxy/<port>/)
+            from georest.view._document import to_json as _doc_json
+            _path = _write_map_document(ee_run_dir, self._run_token, _doc_json(self._build_document(tenant=ee_proxy_tenant or "")))
+            run_param = "&doc=../geeView/src/gee/gee-run/" + os.path.basename(_path)
 
         # Detached mode does NOT need the in-process daemon HTTP
         # server — the detached eeAuth proxy serves both ``/geeView/*``
@@ -2665,7 +3372,7 @@ class mapper:
             # displayed layers match the code the user just executed.
             import time as _t_view
             _v = int(_t_view.time() * 1000)
-            query = f"?v={_v}"
+            query = f"?v={_v}{run_param}"
             # Show the actual mode picked so the user knows whether the
             # proxy is in-process (auto), a subprocess (detached), etc.
             # Also flag WHERE the mode came from so users can trace how
@@ -2699,7 +3406,7 @@ class mapper:
             self._mint_access_token()
             query = "?projectID={}&accessToken={}&accessTokenCreationTime={}".format(
                 self.project, self.accessToken, self.accessTokenCreationTime
-            )
+            ) + run_param
 
         # Determine display mode — if user explicitly sets one, only that one fires.
         # If user explicitly disables one (e.g. open_browser=False), the other opens.
@@ -2733,8 +3440,9 @@ class mapper:
                     pass
             proxy_js = "google.colab.kernel.proxyPort({})".format(colab_port)
             proxy_url = eval_js(proxy_js)
-            geeView_url = "{}/geeView/{}".format(proxy_url, query)
+            geeView_url = "{}/{}{}".format(proxy_url, _SKIN_PAGES[self.skin], query)
             print("Colab Proxy URL:", geeView_url)
+            self.view_url = geeView_url
             self.IFrame = IFrame(src=geeView_url, width="100%", height="{}px".format(iframe_height))
             display(self.IFrame)
         elif IS_WORKBENCH or (self.proxy_url is not None):
@@ -2742,10 +3450,11 @@ class mapper:
             if self.proxy_url is None:
                 self.proxy_url = _detect_proxy_url()
             self.proxy_url = baseDomain(self.proxy_url)
-            geeView_url = "{}/proxy/{}/geeView/{}".format(
-                self.proxy_url, self.port, query
+            geeView_url = "{}/proxy/{}/{}{}".format(
+                self.proxy_url, self.port, _SKIN_PAGES[self.skin], query
             )
             print("Proxy URL:", geeView_url)
+            self.view_url = geeView_url
             self.IFrame = IFrame(src=geeView_url, width="100%", height="{}px".format(iframe_height))
             display(self.IFrame)
         elif ee_proxy_mode == "detached" and ee_proxy_url:
@@ -2758,8 +3467,9 @@ class mapper:
             base = ee_proxy_url.rstrip("/")
             if base.endswith("/ee-api"):
                 base = base[: -len("/ee-api")]
-            url = f"{base}/geeView/{query}"
+            url = f"{base}/{_SKIN_PAGES[self.skin]}{query}"
             print("geeView URL:", url)
+            self.view_url = url
             if want_iframe:
                 self.IFrame = IFrame(src=url, width="100%", height="{}px".format(iframe_height))
                 display(self.IFrame)
@@ -2777,8 +3487,9 @@ class mapper:
             # first, the http.server only binds IPv4, and naive tools
             # (older Python `requests`, curl without Happy Eyeballs)
             # fail with "connection refused" even though 127.0.0.1 works.
-            url = "http://127.0.0.1:{}/geeView/{}".format(self.port, query)
+            url = "http://127.0.0.1:{}/{}{}".format(self.port, _SKIN_PAGES[self.skin], query)
             print("geeView URL:", url)
+            self.view_url = url
             if want_iframe:
                 self.IFrame = IFrame(src=url, width="100%", height="{}px".format(iframe_height))
                 display(self.IFrame)
@@ -3186,6 +3897,15 @@ class mapper:
                 }
                 continue
 
+            # ArcGIS services drawn in the browser: the service and its options.
+            if idDict.get("_is_esri"):
+                _ev = json.loads(idDict["viz"])
+                layers[_unique_name(name)] = {
+                    "esri": {"url": idDict["url"], "kind": _ev.get("esriKind"), "options": _ev},
+                    "visible": idDict.get("visible", "true") == "true",
+                }
+                continue
+
             ee_obj = idDict.get("_ee_obj")
             viz = idDict.get("_viz", {}) or {}
             visible = idDict.get("visible", "true") == "true"
@@ -3249,12 +3969,6 @@ class mapper:
                 mapid_target.getMapId(map_viz)
             except Exception as e:
                 err = str(e)
-                # Truncate verbose tracebacks so the agent sees something
-                # actionable rather than a wall of text.
-                if "\n" in err:
-                    err = err.split("\n")[0]
-                if len(err) > 300:
-                    err = err[:300] + "…"
                 skipped.append({"name": name, "reason": f"getMapId failed: {err}"})
                 continue
 
@@ -3340,7 +4054,12 @@ class mapper:
         # scenes the cloud mask removed entirely -- so "PASS" alone let an
         # agent hand the user a map with nothing on it.
         view_bounds = None
+        view_zoom = None  # the last setZoom after that center
         for cmd in reversed(getattr(self, "mapCommandList", [])):
+            z = re.match(r"map\.setZoom\((\d+)\)", cmd)
+            if z and view_zoom is None:
+                view_zoom = int(z.group(1))
+                continue
             m = re.match(r"synchronousCenterObject\((.+)\)", cmd)
             if m:
                 try:
@@ -3352,39 +4071,125 @@ class mapper:
                     pass
                 break
 
-        def _empty_in_view_warning(img):
-            """Warning text if ``img`` has no unmasked pixel in view_bounds.
+        # Centering on a point (or anything under ~100 m across) records a box
+        # too small to hold a sampled pixel, so every layer looks masked.
+        # Judge the view the zoom opens on instead (~4 tiles across), or
+        # nothing without a zoom.
+        if view_bounds and min(view_bounds[2] - view_bounds[0], view_bounds[3] - view_bounds[1]) < 0.001:
+            if view_zoom is None:
+                view_bounds = None
+            else:
+                import math
+                lng = (view_bounds[0] + view_bounds[2]) / 2
+                lat = (view_bounds[1] + view_bounds[3]) / 2
+                half = 2 * 360 / 2 ** view_zoom
+                view_bounds = (lng - half, lat - half * math.cos(math.radians(lat)),
+                               lng + half, lat + half * math.cos(math.radians(lat)))
 
-            Sampled coarsely (~256 px across) and abandoned after 20 s, so a
-            heavy layer costs at most that much and never fails the test.
-            """
-            if view_bounds is None:
-                return None
+        def _view_scale():
+            """Sampling scale for view_bounds: ~256 px across, at least 30 m."""
             import math
-            import threading
             w, s, e, n = view_bounds
             width_m = max(e - w, n - s) * 111320 * max(math.cos(math.radians((s + n) / 2)), 0.1)
-            scale = max(30, round(width_m / 256))
+            return max(30, round(width_m / 256))
+
+        def _in_view_warnings(img, map_viz, check_range):
+            """Warnings about what ``img`` shows in view_bounds, from one sample.
+
+            - No unmasked pixel at all: the layer shows nothing.
+            - With ``check_range``: nearly every visible pixel is above ``max``
+              on every displayed band, or below ``min``, so the layer draws
+              as one flat color. getMapId is happy with both. In an askterra
+              session, 0-10000 Sentinel-2 reflectance drawn with a 0.02-0.25
+              stretch came out solid white and passed. One band out of range
+              is a tint, and a one-color palette is flat on purpose, so
+              neither is flagged.
+
+            One reduceRegion, sampled coarsely (~256 px across) and abandoned
+            after 20 s, so a heavy layer costs at most that much and never
+            fails the test.
+            """
+            if view_bounds is None:
+                return []
+            import threading
+
+            def _nums(v):
+                if isinstance(v, str):
+                    v = v.split(",")
+                return [float(x) for x in (v if isinstance(v, (list, tuple)) else [v])]
+
+            bands = map_viz.get("bands")
+            if isinstance(bands, str):
+                bands = [b.strip() for b in bands.split(",")]
+            palette = map_viz.get("palette")
+            if isinstance(palette, str):
+                palette = [c for c in palette.split(",") if c.strip()]
+            lo = hi = None
+            if (check_range and "min" in map_viz and "max" in map_viz
+                    and not (isinstance(palette, (list, tuple)) and len(palette) == 1)):
+                try:
+                    lo, hi = _nums(map_viz["min"]), _nums(map_viz["max"])
+                except (TypeError, ValueError):
+                    lo = hi = None
+                # A bound list that cannot pair with the shown bands, or a band
+                # shown twice (gray RGB, which select() refuses), would fail the
+                # whole sample, empty check included: skip the range check.
+                nb = len(bands) if bands else 1
+                if lo is not None and (not (len(lo) in (1, nb) and len(hi) in (1, nb))
+                                       or (bands and len(set(bands)) != len(bands))):
+                    lo = hi = None
+            w, s, e, n = view_bounds
+            scale = _view_scale()
             out = {}
 
             def _run():
                 try:
-                    out["v"] = (ee.Image(img).mask().reduce(ee.Reducer.max())
-                                .reduceRegion(ee.Reducer.max(), ee.Geometry.Rectangle([w, s, e, n]),
-                                              scale, bestEffort=True, maxPixels=1e7)
-                                .values().get(0).getInfo())
+                    image = ee.Image(img)
+                    stack = image.mask().reduce(ee.Reducer.max()).rename("visible")
+                    if hi is not None:
+                        shown = image.select(bands) if bands else image
+                        stack = ee.Image.cat([
+                            stack,
+                            shown.gt(ee.Image.constant(hi)).reduce(ee.Reducer.min()).rename("above"),
+                            shown.lt(ee.Image.constant(lo)).reduce(ee.Reducer.min()).rename("below"),
+                            shown.regexpRename("^", "shown_")])
+                    reducer = (ee.Reducer.min().combine(ee.Reducer.max(), sharedInputs=True)
+                               .combine(ee.Reducer.mean(), sharedInputs=True))
+                    out["v"] = stack.reduceRegion(reducer, ee.Geometry.Rectangle([w, s, e, n]),
+                                                  scale, bestEffort=True, maxPixels=1e7).getInfo()
                 except Exception:
                     pass
 
             t = threading.Thread(target=_run, daemon=True)
             t.start()
             t.join(20)
-            if "v" not in out or out["v"]:
-                return None
-            return (f"No visible pixels in the map's centered extent (sampled at ~{scale} m): "
-                    f"every pixel there is masked. Common causes: a cloud-masked composite with "
-                    f"no clear scenes, a date range with no images, or a threshold nothing met. "
-                    f"Check before telling the user this layer shows something.")
+            if "v" not in out:
+                return []
+            v = out["v"] or {}
+            if not v.get("visible_max"):
+                return [f"No visible pixels in the map's centered extent (sampled at ~{scale} m): "
+                        f"every pixel there is masked. Common causes: a cloud-masked composite with "
+                        f"no clear scenes, a date range with no images, or a threshold nothing met. "
+                        f"Check before telling the user this layer shows something."]
+            if hi is None:
+                return []
+            mins = [x for k, x in v.items() if k.startswith("shown_") and k.endswith("_min") and x is not None]
+            maxs = [x for k, x in v.items() if k.startswith("shown_") and k.endswith("_max") and x is not None]
+            in_view = f" (values in view: {min(mins):g} to {max(maxs):g})" if mins and maxs else ""
+            if (v.get("above_mean") or 0) >= 0.99:
+                return [f"Nearly every visible pixel in view is above this layer's stretch max "
+                        f"({map_viz['max']}) on every displayed band, so it draws as one flat "
+                        f"color{in_view}. The data's range differs from the stretch (for example, "
+                        f"reflectance scaled 0-10000 drawn with a 0-1 stretch): set min/max to the "
+                        f"values in view before describing this layer."]
+            if (v.get("below_mean") or 0) >= 0.99:
+                return [f"Nearly every visible pixel in view is below this layer's stretch min "
+                        f"({map_viz['min']}) on every displayed band, so it draws as one flat "
+                        f"color{in_view}. If the layer is mostly zero or no-data by nature (no "
+                        f"rain, no fire), mask those pixels (selfMask() or updateMask()) so the "
+                        f"basemap shows; otherwise set min/max to the values in view before "
+                        f"describing this layer."]
+            return []
 
         def _test_layer(idx, idDict):
             ee_obj = idDict.get("_ee_obj")
@@ -3420,10 +4225,10 @@ class mapper:
                     return {"name": name, "status": "error",
                             "error": f"tile URL unreachable: {_te}"}
                 return {"name": name, "status": "ok", "error": None}
-            if idDict.get("_is_dynamic_esri"):
-                # Dynamic Esri MapServer: probe the service metadata
-                # endpoint (strip the ``/export?...bbox=`` we appended).
-                _bu = idDict.get("_dyn_base_url_1", "")
+            if idDict.get("_is_dynamic_esri") or idDict.get("_is_esri"):
+                # Esri service: probe the service metadata endpoint (for a
+                # dynamic layer, strip the ``/export?...bbox=`` we appended).
+                _bu = idDict.get("url") or idDict.get("_dyn_base_url_1", "")
                 import re as _re
                 _svc = _re.split(r"/export(?:Image)?\?", _bu)[0]
                 try:
@@ -3476,9 +4281,40 @@ class mapper:
                 return {"name": name, "status": "error", "error": str(e)}
 
             if not style_mode and isinstance(test_obj, ee.Image):
-                empty = _empty_in_view_warning(test_obj)
-                if empty:
-                    warnings.append(empty)
+                warnings.extend(_in_view_warnings(test_obj, map_viz,
+                                                  check_range=not viz.get("autoViz")))
+
+            # --- thematic data drawn without autoViz ---
+            if not style_mode and not viz.get("autoViz"):
+                hand = _hand_styled_class_warning(viz)
+                if hand:
+                    warnings.append(hand)
+                else:
+                    # Class properties already on the image mean the data is
+                    # thematic; drawing it with a palette ignores them.
+                    try:
+                        src = ee_obj.first() if ee_obj.__class__.__name__ == "ImageCollection" else ee_obj
+                        if isinstance(src, ee.Image) or ee_obj.__class__.__name__ == "ImageCollection":
+                            info = ee.Dictionary({"b": ee.Image(src).bandNames(),
+                                                  "p": ee.Image(src).propertyNames()}).getInfo()
+                            props = set(info.get("p") or [])
+                            classed = [b for b in (info.get("b") or [])
+                                       if f"{b}_class_values" in props]
+                            shown = map_viz.get("bands")
+                            if isinstance(shown, str):
+                                shown = [s.strip() for s in shown.split(",")]
+                            if shown:
+                                classed = [b for b in classed if b in shown]
+                            elif info.get("b") and len(info["b"]) > 1:
+                                classed = [b for b in classed if b == info["b"][0]]
+                            if classed:
+                                warnings.append(
+                                    f"Band '{classed[0]}' carries class properties "
+                                    f"({classed[0]}_class_values...) but autoViz is off, so "
+                                    f"the legend and area chart ignore its classes. Use "
+                                    f"{{'autoViz': True, 'canAreaChart': True}}.")
+                    except Exception:
+                        pass
 
             # --- autoViz validation: check class properties exist for band names ---
             # When autoViz is True, the viewer expects <bandName>_class_values,
@@ -3603,8 +4439,8 @@ class mapper:
                                 err_msg = (
                                     f"autoViz is True but class properties are set for "
                                     f"bands that don't exist in this image "
-                                    f"({', '.join(sorted(orphan_prefixes)[:3])}). "
-                                    f"Actual bands: {', '.join(band_names[:5])}. "
+                                    f"({', '.join(sorted(orphan_prefixes))}). "
+                                    f"Actual bands: {', '.join(band_names)}. "
                                     f"Rename the properties to match the band names "
                                     f"(e.g. {band_names[0]}_class_values)."
                                 )
@@ -3637,6 +4473,15 @@ class mapper:
         layers.sort(key=lambda x: next(
             (i for i, d in enumerate(self.idDictList) if d.get("name") == x["name"]), 0
         ))
+
+        # Single-year layers of one series belong in a time lapse.
+        year_groups = _year_layer_groups([
+            (d.get("name"), d.get("function") == "addSerializedTimeLapse")
+            for d in self.idDictList if d.get("_ee_obj") is not None
+        ])
+        for l in layers:
+            if l["status"] == "ok" and l["name"] in year_groups:
+                l.setdefault("warnings", []).append(_year_layer_warning(year_groups[l["name"]]))
 
         all_passed = all(l["status"] == "ok" for l in layers)
         return {"pass": all_passed, "layers": layers}
@@ -3841,10 +4686,13 @@ class mapper:
         from geeViz.outputLib import charts as _cl
         import datetime as _dt
 
-        # Get the viewer URL without opening a browser
-        url = self.view(open_browser=False)
+        # Build the viewer page without opening a browser or an inline
+        # frame, then screenshot the URL view() built. view() returns
+        # nothing; it records the URL on ``self.view_url``.
+        self.view(open_browser=False, open_iframe=False)
+        url = self.view_url
         if not url:
-            return {"error": "No viewer URL available — add layers first."}
+            return {"error": "No viewer URL available. Add layers first."}
 
         png_bytes, console_msgs = _cl.screenshot_url(url, width=width, height=height, wait_seconds=wait_seconds)
 

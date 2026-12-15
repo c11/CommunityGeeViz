@@ -88,12 +88,19 @@ if _SANDBOX_ENABLED:
         # trusted-lib function could reveal internal secrets or an admin
         # code path the attacker hasn't discovered yet.
         "gc", "inspect", "dis", "traceback",
+        # Name resolvers: pydoc.locate('os') and pkgutil.resolve_name('os')
+        # return any loaded module by name, os.environ included.
+        "pydoc", "pkgutil",
         # ── Archive libraries — file-extraction path traversal (zip slip) ──
         "zipfile", "tarfile", "gzip", "bz2", "lzma",
         # ── Serialization — unpickling can execute arbitrary code ──
         "pickle", "shelve", "dbm", "sqlite3",
         # ── Misc high-risk ──
         "pty", "pipes", "webbrowser", "getpass",
+        # Browser automation: a browser it launches is a separate process, so
+        # its requests never pass the socket audit hook. geeViz prints report
+        # PDFs through playwright itself (outputLib.pdf, a trusted frame).
+        "playwright", "selenium", "pyppeteer",
     })
     # Safe dotted submodules under otherwise-blocked top-levels. These are
     # stdlib housekeeping imports (locks, cleanup callbacks, event contexts)
@@ -212,7 +219,7 @@ if _SANDBOX_ENABLED:
 
         Everything under site-packages is "trusted" -- which includes
         georest, a full HTTP client. So user code could call
-        ``georest.restesri._http.fetch_json("http://169.254.169.254/...")``
+        ``georest.esri._http.fetch_json("http://169.254.169.254/...")``
         and read the instance's service-account token: georest has no
         SSRF policy, and geeViz's ``_ssrf.check_url`` only guards geeViz's
         own helpers. Checked here, at the connect -- after DNS and after
@@ -322,6 +329,18 @@ if _SANDBOX_ENABLED:
             if _called_from_trusted_lib():
                 return
             raise PermissionError(f"Sandbox: {event} is blocked.")
+        elif event == "pickle.find_class":
+            # Unpickling, by whatever name it is reached. The static check
+            # refuses calls NAMED like an unpickler, but an alias is not a
+            # name: ``f = pd.compat.pickle_compat.loads; f(payload)`` ran a
+            # __reduce__ payload. Every unpickle that loads a callable
+            # passes through find_class, so refuse it for as long as user
+            # code runs, and from trusted frames too: the payload executes
+            # inside the library's own frames, which is exactly what makes
+            # them look trusted.
+            raise PermissionError(
+                "Sandbox: unpickling is blocked (it can run arbitrary code). "
+                "Load data from JSON, CSV, GeoJSON or Earth Engine instead.")
         elif event == "open":
             # Path-scoped file access. Original design: block deny-listed
             # paths REGARDLESS of caller so attackers couldn't smuggle
@@ -792,6 +811,13 @@ try:
             "quality, solar, timezone, roads) remain available."
         )
     _SERVER_INSTRUCTIONS = _SERVER_INSTRUCTIONS.replace("<!--GMAPS_AI_STATUS-->", _ai_block)
+    # Street View: same env var googleMapsLib enforces (set by run_ui from
+    # tenant.tools.enable_street_view; absent = on for standalone use).
+    from geeViz.googleMapsLib import street_view_instructions, street_view_enabled
+    _SERVER_INSTRUCTIONS = street_view_instructions(_SERVER_INSTRUCTIONS, street_view_enabled())
+    # Skills: the one-line index (the load_skill tool serves the bodies).
+    from geeViz import skills as _skills_mod
+    _SERVER_INSTRUCTIONS = _SERVER_INSTRUCTIONS.replace("<!--SKILLS_INDEX-->", _skills_mod.index_markdown())
     print(f"[geeViz MCP] Loaded instructions: {len(_SERVER_INSTRUCTIONS)} chars, {len(_SERVER_INSTRUCTIONS.split())} words (gmaps AI: {'ENABLED' if _ai_on else 'DISABLED'})", file=sys.stderr, flush=True)
 except Exception:
     _SERVER_INSTRUCTIONS = None
@@ -1106,8 +1132,8 @@ _pre_usage_call_tool = _tool_manager_call_tool_with_scrub
 _LLM_USAGE_FIELD = "_llm_usage"
 
 
-def _put_in_structured(structured: dict, records: list) -> None:
-    """Write the usage field into a structuredContent dict, in place.
+def _put_in_structured(structured: dict, records, field: str = _LLM_USAGE_FIELD) -> None:
+    """Write a transport field into a structuredContent dict, in place.
 
     A single-key ``{"result": "<json string>"}`` envelope holds the real
     payload as text, so the field goes INSIDE it — that is where the
@@ -1119,21 +1145,22 @@ def _put_in_structured(structured: dict, records: list) -> None:
         try:
             inner = json.loads(inner_text)
             if isinstance(inner, dict):
-                inner[_LLM_USAGE_FIELD] = records
+                inner[field] = records
                 structured["result"] = json.dumps(inner)
                 return
         except (json.JSONDecodeError, TypeError):
             pass
-    structured[_LLM_USAGE_FIELD] = records
+    structured[field] = records
 
 
-def _attach_llm_usage(result, records: list):
+def _attach_llm_usage(result, records: list, field: str = _LLM_USAGE_FIELD):
     """Put ``records`` on the tool result, wherever the result keeps data.
 
     Prefers ``structuredContent`` because it survives untouched; falls
     back to re-serializing the first JSON text part. Returns the result
     either way — a tool call must not fail because its accounting could
-    not be attached.
+    not be attached. ``field`` names the transport field; the map-layer
+    snapshot rides the same path as LLM usage.
     """
     if not records:
         return result
@@ -1151,14 +1178,14 @@ def _attach_llm_usage(result, records: list):
     # produces. Test the wiring, not just the helper.
     if (isinstance(result, tuple) and len(result) == 2
             and isinstance(result[1], dict)):
-        _put_in_structured(result[1], records)
+        _put_in_structured(result[1], records, field)
         return result
 
     structured = getattr(result, "structuredContent", None) or getattr(
         result, "structured_content", None
     )
     if isinstance(structured, dict):
-        _put_in_structured(structured, records)
+        _put_in_structured(structured, records, field)
         return result
 
     content = getattr(result, "content", None)
@@ -1174,7 +1201,7 @@ def _attach_llm_usage(result, records: list):
             continue
         if not isinstance(payload, dict):
             continue
-        payload[_LLM_USAGE_FIELD] = records
+        payload[field] = records
         new_text = json.dumps(payload)
         try:
             setattr(item, "text", new_text)
@@ -1204,22 +1231,194 @@ def _attach_llm_usage(result, records: list):
 from geeViz import llmUsage as _lu
 
 
+# ── Map layers, for the agent's export panel ──────────────────────────────
+#
+# The session's map layers live only in this process (``Map.idDictList``
+# in the session namespace), but the agent's export panel runs in the
+# agent server, possibly on another Cloud Run instance than the one that
+# ran the code. So when a map is SHOWN - map_control's view or export
+# got past layer validation and wrote the map - its
+# layers ride back on that tool result in ``_map_layers``: name, the
+# serialized Earth Engine expression, the viz and the map's name. The
+# agent drains it into its database, the same way ``_llm_usage`` is
+# drained. The model never sees it.
+#
+# Only shown maps count. Layers merely added, or on a map that failed
+# validation and never rendered, are not reported: the panel listed one
+# from a map that never appeared, which the person had never seen.
+#
+# Layers carrying a serialized expression can be rebuilt and exported.
+# A GeoJSON layer (GeoJSON given to addLayer, or an ArcGIS Feature Service
+# fetched in Python: one with a token, or on the original skin) carries its
+# features instead, and
+# downloads as a file with no Earth Engine involved. Tile layers are
+# listed with an empty ``item`` so the panel can say why they cannot be.
+_MAP_LAYERS_FIELD = "_map_layers"
+_EXPORTABLE_LAYER_FUNCTIONS = frozenset({
+    "addSerializedLayer", "addSerializedTimeLapse", "addSerializedSelectLayer"})
+
+
+def _is_geojson_layer(d) -> bool:
+    """A map layer drawn from GeoJSON held in the page."""
+    if d.get("function") != "addLayer" or not isinstance(d.get("item"), str):
+        return False
+    viz = d.get("viz", "{}")
+    try:
+        viz = json.loads(viz) if isinstance(viz, str) else (viz or {})
+    except ValueError:
+        return False
+    return isinstance(viz, dict) and viz.get("layerType") == "geoJSONVector"
+
+
+def _map_display_name(filename) -> str:
+    """A shown map's name for the panel, from its file: ``lcms_utah.html``
+    becomes ``lcms utah``."""
+    stem = os.path.splitext(os.path.basename(str(filename or "")))[0]
+    return _wl_re.sub(r"[_\s]+", " ", stem).strip() or "Map"
+
+
+def _map_file_of(url_or_path) -> str:
+    """The shown map's HTML file name (the chat's artifact name), from a
+    path or a ``file:///`` URL. Empty for a served map (http URL)."""
+    import urllib.parse
+
+    s = str(url_or_path or "")
+    if s.startswith(("http://", "https://")):
+        return ""
+    if s.startswith("file:"):
+        s = urllib.parse.unquote(urllib.parse.urlparse(s).path)
+    name = os.path.basename(s.replace("\\", "/"))
+    return name if name.lower().endswith((".html", ".htm")) else ""
+
+
+def _note_shown_map(sess, Map, map_name: str, map_file: str = "") -> None:
+    """Queue the layers of a map that was just shown, for the result of
+    the tool call that showed it. The shared default session is never
+    reported, so one person's layers cannot reach another's panel.
+    ``map_file`` is the map's HTML file, so the panel can open it."""
+    if getattr(sess, "session_id", None) in (None, "", _DEFAULT_SESSION_ID):
+        return
+    entries = []
+    for d in getattr(Map, "idDictList", None) or []:
+        fn = d.get("function", "")
+        item = d.get("item", "")
+        entries.append({
+            "name": d.get("name", ""),
+            "function": fn,
+            "item": item if isinstance(item, str) and (
+                fn in _EXPORTABLE_LAYER_FUNCTIONS or _is_geojson_layer(d)) else "",
+            "viz": d.get("viz", "{}") if isinstance(d.get("viz", "{}"), str) else json.dumps(d.get("viz")),
+            "map": map_name,
+            "map_file": map_file,
+        })
+    if entries:
+        pending = getattr(sess, "shown_map_layers", None) or []
+        sess.shown_map_layers = pending + entries
+
+
+def _map_layer_snapshot(session_id) -> list | None:
+    """The layers of maps shown since last reported (then forgotten), or None.
+
+    Never creates a session: a call with no session, or for one this
+    process has not seen, has nothing to report.
+    """
+    sid = str(session_id or "").strip()
+    if not sid or sid == _DEFAULT_SESSION_ID:
+        return None
+    sess = _sessions.get(sid)
+    if sess is None:
+        return None
+    entries = getattr(sess, "shown_map_layers", None) or None
+    if entries:
+        sess.shown_map_layers = []
+    return entries
+
+
 async def _tool_manager_call_tool_with_usage(
     name, arguments, context=None, convert_result=False
 ):
-    """Collect LLM usage reported during one tool call and attach it."""
+    """Collect LLM usage reported during one tool call and attach it,
+    along with the layers of any map the call showed."""
+    # Read before the call: an inner wrapper pops ``_agent_session_id``.
+    session_id = None
+    if isinstance(arguments, dict):
+        session_id = arguments.get("session_id") or arguments.get("_agent_session_id")
     with _lu.collect() as records:
         result = await _pre_usage_call_tool(
             name, arguments, context=context, convert_result=convert_result
         )
     try:
-        return _attach_llm_usage(result, list(records))
+        result = _attach_llm_usage(result, list(records))
     except Exception:
         # Accounting must never cost a caller their result.
         return result
+    try:
+        layers = _map_layer_snapshot(session_id)
+        if layers:
+            result = _attach_llm_usage(result, layers, _MAP_LAYERS_FIELD)
+    except Exception:
+        pass
+    return result
 
 
 app._tool_manager.call_tool = _tool_manager_call_tool_with_usage
+
+# Sync tools run on worker threads (see ``logged_fn_threaded`` below), so
+# calls from different sessions overlap instead of queueing behind one
+# another on the event loop. The pool is sized for a Cloud Run instance's
+# request concurrency (20) with room for parallel calls within a session.
+import asyncio
+import contextlib
+import threading
+
+_TOOL_POOL = None
+_TOOL_POOL_LOCK = threading.Lock()
+
+
+def _tool_pool():
+    """The shared worker pool for sync tools, created on first use."""
+    global _TOOL_POOL
+    if _TOOL_POOL is None:
+        import concurrent.futures as _cf
+        with _TOOL_POOL_LOCK:
+            if _TOOL_POOL is None:
+                _TOOL_POOL = _cf.ThreadPoolExecutor(
+                    max_workers=int(os.environ.get("GEEVIZ_MCP_TOOL_THREADS", "32")),
+                    thread_name_prefix="geeviz-tool")
+    return _TOOL_POOL
+
+
+# Tools that read or change a session's map, namespace or outputs. Two of
+# these in one session run one at a time, in the order they arrived, the
+# way they did when every sync tool ran on the event loop. Lookups
+# (inspect_asset, search_codebase, search_datasets, ...) are not in the
+# set: a step that asks for three datasets at once gets them in parallel.
+_SESSION_SERIAL_TOOLS = frozenset({
+    "run_code", "map_control", "save_session", "view_output", "export_image",
+})
+_SESSION_TURN_LOCKS: dict = {}
+
+
+@contextlib.asynccontextmanager
+async def _session_turn(tool_name, kwargs):
+    """Hold this session's turn for a state-touching tool; no-op otherwise.
+
+    A lock per session id, made on first use. Locks are tiny and a
+    session's id is reused across its whole conversation, so the map is
+    left to grow with the process (a Cloud Run instance lives hours, not
+    months); dropping an idle lock would let two calls hold different
+    locks for the same session.
+    """
+    if tool_name not in _SESSION_SERIAL_TOOLS:
+        yield
+        return
+    sid = (kwargs or {}).get("session_id") or ""
+    lock = _SESSION_TURN_LOCKS.get(sid)
+    if lock is None:
+        lock = _SESSION_TURN_LOCKS.setdefault(sid, asyncio.Lock())
+    async with lock:
+        yield
+
 
 # Wrap app.tool() to auto-log every tool invocation
 _original_app_tool = app.tool
@@ -1237,10 +1436,11 @@ def _logging_tool_decorator(*dec_args, **dec_kwargs):
         async def logged_fn(*args, **kwargs):
             _log_tool_call(fn.__name__, kwargs)
             try:
-                result = fn(*args, **kwargs)
-                # Handle both sync and async tool functions
-                if _insp.isawaitable(result):
-                    result = await result
+                async with _session_turn(fn.__name__, kwargs):
+                    result = fn(*args, **kwargs)
+                    # Handle both sync and async tool functions
+                    if _insp.isawaitable(result):
+                        result = await result
                 _log_tool_call(fn.__name__, kwargs, result=result)
                 return result
             except Exception as exc:
@@ -1261,7 +1461,6 @@ def _logging_tool_decorator(*dec_args, **dec_kwargs):
         except Exception:
             pass
 
-        # If original fn is not async, keep it sync for FastMCP
         if not _insp.iscoroutinefunction(fn):
             @functools.wraps(fn)
             def logged_fn_sync(*args, **kwargs):
@@ -1273,7 +1472,25 @@ def _logging_tool_decorator(*dec_args, **dec_kwargs):
                 except Exception as exc:
                     _log_tool_call(fn.__name__, kwargs, error=exc)
                     raise
-            return original_decorator(logged_fn_sync)
+
+            # FastMCP runs a sync tool inline on its one event loop, so a
+            # slow one (an EE metadata fetch, a map build, an FIA
+            # estimate) stalled every other session's tool calls and the
+            # agent's per-step list_tools. Register an async front that
+            # runs the sync body on a worker thread instead. The module
+            # name stays the sync function, so in-process callers and
+            # tests that call ``inspect_asset(...)`` directly still get a
+            # value, not a coroutine.
+            @functools.wraps(fn)
+            async def logged_fn_threaded(*args, **kwargs):
+                from geeViz.eeAuth.threadctx import run_in_context as _ric
+                call = functools.partial(_ric(logged_fn_sync), *args, **kwargs)
+                async with _session_turn(fn.__name__, kwargs):
+                    return await asyncio.get_running_loop().run_in_executor(
+                        _tool_pool(), call)
+
+            original_decorator(logged_fn_threaded)
+            return logged_fn_sync
 
         return original_decorator(logged_fn)
 
@@ -1294,33 +1511,31 @@ _LOG_DIR = os.path.join(_THIS_DIR, "logs")
 os.makedirs(_LOG_DIR, exist_ok=True)
 _TOOL_LOG_FILE = os.path.join(_LOG_DIR, "tool_calls.log")
 
+# httpx logs every request at INFO ("HTTP Request: POST ... 200 OK").
+# Inside run_code that lands in the call's stderr, where a successful
+# Gemini call reads like a failure. Warnings and errors still show.
+for _noisy in ("httpx", "httpcore"):
+    _logging.getLogger(_noisy).setLevel(_logging.WARNING)
+
 _tool_logger = _logging.getLogger("geeViz.mcp.tools")
 _tool_logger.setLevel(_logging.DEBUG)
 _tool_fh = _logging.FileHandler(_TOOL_LOG_FILE, encoding="utf-8")
 _tool_fh.setFormatter(_logging.Formatter("%(message)s"))
 _tool_logger.addHandler(_tool_fh)
-_log_result_limit = 5000
-
 def _log_tool_call(tool_name: str, args: dict, result=None, error=None):
-    """Log a tool invocation to the tool_calls.log file."""
+    """Log a tool invocation, in full, to the tool_calls.log file."""
     ts = _datetime.datetime.now().isoformat(timespec="seconds")
-    # Truncate large arg values for readability
-    clean_args = {}
-    for k, v in (args or {}).items():
-        s = str(v)
-        clean_args[k] = s[:_log_result_limit] + "..." if len(s) > _log_result_limit else s
     entry = {
         "timestamp": ts,
         "tool": tool_name,
-        "args": clean_args,
+        "args": {k: str(v) for k, v in (args or {}).items()},
     }
     if error:
         entry["status"] = "ERROR"
-        entry["error"] = str(error)[:_log_result_limit]
+        entry["error"] = str(error)
     else:
-        result_str = str(result)
         entry["status"] = "OK"
-        entry["result_preview"] = result_str[:_log_result_limit] + "..." if len(result_str) > _log_result_limit else result_str
+        entry["result_preview"] = str(result)
     import json as _json_log
     _tool_logger.info(_json_log.dumps(entry))
 
@@ -1542,7 +1757,7 @@ def _build_module_tree():
 
         # Parse with AST
         members, module_doc = _ast_extract_members(spec.origin)
-        first_line = module_doc.split("\n")[0].strip()[:100] if module_doc else ""
+        first_line = module_doc.split("\n")[0].strip() if module_doc else ""
 
         short = leaf
         entry = {"fq": modname, "mod": None, "file": spec.origin,
@@ -1557,6 +1772,43 @@ def _build_module_tree():
             tree[short] = entry
         fq_map[short] = modname
         fq_map[modname] = modname
+
+    # --- georest.usfs, behind the geeViz.fsInsights front door ---------
+    # The FIA and LCMS clients moved to georest; geeViz/fsInsights is now
+    # an __init__ that re-exports them, with no source of its own to walk.
+    # Index georest's modules under their real names, under the old
+    # geeViz.fsInsights.* names (search_codebase(name=
+    # "geeViz.fsInsights.fia.estimate") is what sessions ask), and by
+    # short name (module="fia"), so discovery finds the moved code.
+    try:
+        import georest.usfs as _usfs
+    except Exception:
+        _usfs = None
+    if _usfs is not None:
+        for importer, modname, ispkg in pkgutil.walk_packages(
+            _usfs.__path__, prefix="georest.usfs."
+        ):
+            leaf = modname.rsplit(".", 1)[-1]
+            if leaf.startswith("_") or leaf.startswith("test_"):
+                continue
+            try:
+                spec = importlib.util.find_spec(modname)
+            except (ModuleNotFoundError, ValueError):
+                continue
+            if spec is None or spec.origin is None:
+                continue
+            members, module_doc = _ast_extract_members(spec.origin)
+            entry = {"fq": modname, "mod": None, "file": spec.origin,
+                     "members": members,
+                     "doc": module_doc.split("\n")[0].strip() if module_doc else "",
+                     "is_pkg": ispkg, "module_doc": module_doc}
+            old_name = "geeViz.fsInsights." + modname[len("georest.usfs."):]
+            for key in (modname, old_name):
+                tree[key] = entry
+                fq_map[key] = modname
+            if leaf not in tree:
+                tree[leaf] = entry
+                fq_map[leaf] = modname
 
     # --- Packages list their submodules -------------------------------
     # A package's spec.origin is its __init__.py, and a re-export-only
@@ -1593,7 +1845,7 @@ def _build_module_tree():
                 try:
                     ex_tree = ast.parse(source)
                     doc = ast.get_docstring(ex_tree) or ""
-                    desc = doc.split("\n")[0].strip()[:100] if doc else ""
+                    desc = doc.split("\n")[0].strip() if doc else ""
                 except SyntaxError:
                     pass
                 if not desc:
@@ -1612,7 +1864,7 @@ def _build_module_tree():
                     if cell.get("cell_type") == "markdown":
                         src = "".join(cell.get("source", [])).strip()
                         if src:
-                            desc = src.split("\n")[0].lstrip("#").strip()[:100]
+                            desc = src.split("\n")[0].lstrip("#").strip()
                             break
             except Exception:
                 pass
@@ -1652,7 +1904,7 @@ def _get_module(entry):
     return entry["mod"]
 
 
-def _describe_object(obj, name="", module_name="", max_size=20000):
+def _describe_object(obj, name="", module_name=""):
     """Return a JSON-safe description of any Python object."""
     result = {"name": name}
     if module_name:
@@ -1661,10 +1913,8 @@ def _describe_object(obj, name="", module_name="", max_size=20000):
     if _inspect.ismodule(obj):
         members = [m for m in sorted(dir(obj)) if not m.startswith("_")]
         result["type"] = "module"
-        result["docstring"] = (_inspect.getdoc(obj) or "")[:500]
-        result["public_members"] = members[:200]
-        if len(members) > 200:
-            result["note"] = f"Showing 200 of {len(members)} members. Use query= to filter."
+        result["docstring"] = _inspect.getdoc(obj) or ""
+        result["public_members"] = members
         return result
 
     if _inspect.isclass(obj):
@@ -1694,37 +1944,24 @@ def _describe_object(obj, name="", module_name="", max_size=20000):
     try:
         import ee as _ee
         if isinstance(obj, _ee.ComputedObject):
-            result["repr"] = repr(obj)[:500]
+            result["repr"] = repr(obj)
             return result
     except Exception:
         pass
 
     if isinstance(obj, dict):
-        serialized = json.dumps(_make_serializable(obj), default=str)
-        if len(serialized) > max_size:
-            result["keys"] = list(obj.keys())[:100]
-            # Show sample of first 3 entries
-            sample = {k: _make_serializable(v) for k, v in list(obj.items())[:3]}
-            result["sample"] = sample
-            result["note"] = f"Large dict ({len(obj)} keys). Showing keys + 3 samples."
-        else:
-            result["value"] = _make_serializable(obj)
+        result["value"] = _make_serializable(obj)
         return result
 
     if isinstance(obj, (list, tuple)):
-        if len(obj) > 50:
-            result["length"] = len(obj)
-            result["sample"] = _make_serializable(list(obj[:5]))
-            result["note"] = f"Large {type(obj).__name__} ({len(obj)} items). Showing first 5."
-        else:
-            result["value"] = _make_serializable(list(obj))
+        result["value"] = _make_serializable(list(obj))
         return result
 
     # Scalar or other
     try:
         result["value"] = _make_serializable(obj)
     except Exception:
-        result["repr"] = repr(obj)[:500]
+        result["repr"] = repr(obj)
     return result
 
 # ---------------------------------------------------------------------------
@@ -1802,7 +2039,54 @@ def _get_session(session_id: str | None = None) -> _SessionState:
     with _sessions_lock:
         if sid not in _sessions:
             _sessions[sid] = _SessionState(sid)
+            if sid != _DEFAULT_SESSION_ID:
+                _recover_history(_sessions[sid])
         return _sessions[sid]
+
+
+_RUN_CODE_CALL_MARK = _wl_re.compile(r"^# --- run_code call \d+ ---\n", _wl_re.M)
+
+
+def _recover_history(sess: "_SessionState") -> None:
+    """Reload a session's code history from its saved script, if any.
+
+    The history lives in memory, so a restarted server (a deploy, an
+    idle shutdown, another instance) met "save this script" in a session
+    that had run code with "No code has been executed yet". Every
+    successful run_code also rewrites ``<script_dir>/session_*.py`` with
+    one marked section per call; the newest such file is the history.
+    Variables are not restored, only the code.
+    """
+    try:
+        files = [os.path.join(sess.script_dir, f) for f in os.listdir(sess.script_dir)
+                 if f.startswith("session_") and f.endswith(".py")]
+    except FileNotFoundError:
+        return
+    if not files:
+        return
+    newest = max(files, key=os.path.getmtime)
+    try:
+        with open(newest, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return
+    blocks = [b.strip("\n") for b in _RUN_CODE_CALL_MARK.split(text)[1:] if b.strip()]
+    for block in blocks:
+        a = _analyze_block_ast(block)
+        sess.code_history.append(block)
+        sess.code_history_meta.append({
+            "source": block,
+            "names_bound": set(a["bound_static"]),
+            "names_read": set(a["read"]),
+            "names_touched": set(a["touched"]),
+            "is_import": a["is_import"],
+            "wildcard_import": a["wildcard_import"],
+            "parse_error": a["parse_error"],
+            "succeeded": True,
+            "recovered": True,
+        })
+    if blocks:
+        sess.current_script_path = newest
 
 
 # Backward-compatible module-level references for non-session-aware code
@@ -1979,6 +2263,59 @@ def _ensure_initialized(session_id: str | None = None):
     return sess
 
 
+def _stringify_feature_ids(gj):
+    """Make every GeoJSON feature ``id`` a string. ee.Feature copies a
+    feature's ``id`` into system:index unchanged, and Earth Engine rejects
+    a non-string one server-side ("Value of property 'system:index' must
+    be a string"); ArcGIS ``f=geojson`` sends integer OBJECTIDs.
+
+    Also renames property names with a period, which Earth Engine rejects
+    ("Invalid property name: 'Shape.STArea()'"): services on SQL Server
+    name their geometry fields that way. The period becomes ``_``, and an
+    existing name is never overwritten."""
+    if isinstance(gj, dict):
+        for f in gj.get("features") or ():
+            if not isinstance(f, dict):
+                continue
+            if f.get("id") is not None and not isinstance(f["id"], str):
+                f["id"] = str(f["id"])
+            props = f.get("properties")
+            if isinstance(props, dict) and any("." in str(k) for k in props):
+                renamed = {}
+                for k, v in props.items():
+                    if "." in str(k):
+                        new = str(k).replace(".", "_")
+                        while new in props or new in renamed:
+                            new += "_"
+                        k = new
+                    renamed[k] = v
+                f["properties"] = renamed
+    return gj
+
+
+def _install_string_feature_ids(services):
+    """Wrap georest's queryFeatureService so what it returns can go
+    straight into ee.FeatureCollection. In place on the module, so every
+    route to it (dotted path, ``from ... import``, geeViz.esriLib) gets it."""
+    import functools
+
+    orig = services.queryFeatureService
+    if getattr(orig, "_geeviz_string_ids", False):
+        return
+
+    @functools.wraps(orig)  # keeps the signature esriLib inspects
+    def queryFeatureService(*args, **kwargs):
+        return _stringify_feature_ids(orig(*args, **kwargs))
+
+    queryFeatureService.__doc__ = (orig.__doc__ or "") + (
+        "\n\nIn geeViz run_code: feature ids come back as strings, and a field "
+        "name with a period comes back with ``_`` in its place "
+        "(``Shape.STArea()`` -> ``Shape_STArea()``), so the result loads "
+        "straight into ``ee.FeatureCollection``.\n")
+    queryFeatureService._geeviz_string_ids = True
+    services.queryFeatureService = queryFeatureService
+
+
 def _ensure_initialized_locked(session_id: str | None = None):
     _ensure_ee_initialized()
     if not _MODULE_TREE:
@@ -1993,6 +2330,7 @@ def _ensure_initialized_locked(session_id: str | None = None):
     import geeViz.edwLib as edw
     import geeViz.geePalettes as palettes
     import geeViz.weather as wx
+    import geeViz.fireLib as _fl_mod
     from geeViz.outputLib import charts as cl
     from geeViz.outputLib import thumbs as tl
     from geeViz.outputLib import reports as rl
@@ -2030,17 +2368,26 @@ def _ensure_initialized_locked(session_id: str | None = None):
     # georest -- RCR's Esri/ArcGIS REST client, which geeViz.esriLib now
     # delegates to. Pre-loaded (submodules too, so dotted paths resolve)
     # for the same reason as pandas: search_codebase(module=
-    # "georest.restesri.portal") has to find it, or an agent told to use
+    # "georest.esri.portal") has to find it, or an agent told to use
     # it concludes it does not exist. Its network access from run_code is
     # held to geeViz's SSRF policy by _connect_refusal.
     try:
         import georest as _georest_mod
-        import georest.restesri.portal  # noqa: F401
-        import georest.restesri.services  # noqa: F401
+        import georest.esri.portal  # noqa: F401
+        import georest.esri.services  # noqa: F401
     except Exception:
         _georest_mod = None
+    else:
+        try:
+            _install_string_feature_ids(georest.esri.services)
+        except Exception:
+            pass
     import pandas as _pd_mod
     import numpy as _np_mod
+    # Printed tables come back whole; pandas elides past 60 rows by default.
+    # (numpy's equivalent is set per run, in run_code.)
+    _pd_mod.set_option("display.max_rows", None, "display.max_columns", None,
+                       "display.width", None, "display.max_colwidth", None)
 
     # Each session gets its own Map instance for layer isolation
     session_map = gv.mapper() if session_id and session_id != _DEFAULT_SESSION_ID else gv.Map
@@ -2048,6 +2395,56 @@ def _ensure_initialized_locked(session_id: str | None = None):
     # Per-session save_file writes to session's output dir
     def _session_save_file(filename, content, mode="w"):
         return _safe_write_file(filename, content, mode, output_dir=sess.output_dir)
+
+    # Files the user uploaded in this conversation. The web server stages
+    # each converted vector upload (shapefile, KML, GPKG, GeoJSON...) as
+    # GeoJSON in <session output dir>/uploads/. Without this the only copy
+    # was the GeoJSON pasted into the prompt, which the model had to
+    # retype into code: a large layer came back cut short or empty.
+    _uploads_dir = os.path.join(sess.output_dir, "uploads")
+
+    def _session_list_uploads():
+        """Names of the files uploaded in this conversation, for load_upload()."""
+        try:
+            return sorted(f for f in os.listdir(_uploads_dir) if not f.startswith("."))
+        except FileNotFoundError:
+            return []
+
+    def _session_load_upload(name=None):
+        """Read a file the user uploaded in this conversation.
+
+        Vector uploads are stored as GeoJSON and come back as a dict, ready
+        for ``ee.FeatureCollection(load_upload("name"))`` with every vertex
+        and attribute intact. ``name`` may be the stored name or the name
+        the user uploaded ("tracts.zip" finds "tracts.geojson"); with one
+        upload it may be omitted.
+        """
+        names = _session_list_uploads()
+        if not names:
+            raise FileNotFoundError(
+                "No uploaded file is available to this run. A file attached "
+                "earlier can be out of reach now (the server may have moved "
+                "this conversation, and small text files such as CSVs travel "
+                "inside the message instead of being stored). If the user "
+                "mentions a file whose contents are not already in the "
+                "conversation, tell them you cannot reach it here and ask "
+                "them to attach it again.")
+        if name is None:
+            if len(names) != 1:
+                raise ValueError(f"Several uploads; pass one of {names}")
+            pick = names[0]
+        else:
+            want = os.path.basename(str(name)).lower()
+            stem = want.rsplit(".", 1)[0] if "." in want else want
+            pick = (next((n for n in names if n.lower() == want), None)
+                    or next((n for n in names if n.lower().rsplit(".", 1)[0] == stem), None))
+            if pick is None:
+                raise FileNotFoundError(f"No upload named {name!r}; uploads: {names}")
+        path = os.path.join(_uploads_dir, pick)
+        with open(path, encoding="utf-8") as fh:
+            if pick.lower().endswith((".geojson", ".json")):
+                return json.load(fh)
+            return fh.read()
 
     sess._map_ref = session_map
     # Helpful stubs that fire when the agent accidentally tries to call an
@@ -2081,6 +2478,9 @@ def _ensure_initialized_locked(session_id: str | None = None):
         # needs only ee and geeViz itself.
         "wx": wx,
         "weather": wx,
+        # Fire: official perimeters (NIFC) and the two-date burn change.
+        "fl": _fl_mod,
+        "fireLib": _fl_mod,
         "cl": cl,
         "tl": tl,
         "rl": rl,
@@ -2090,6 +2490,8 @@ def _ensure_initialized_locked(session_id: str | None = None):
         "numpy": _np_mod,
         "np": _np_mod,
         "save_file": _session_save_file,
+        "load_upload": _session_load_upload,
+        "list_uploads": _session_list_uploads,
         # Clear-error stubs for MCP tool names the agent sometimes calls
         # from inside run_code as if they were Python functions.
         "search_datasets": _mcp_tool_stub("search_datasets"),
@@ -2325,7 +2727,7 @@ def _diff_namespace(before: dict, after: dict, skip_names: set = None) -> set:
 # block that happens to reference them.
 _REPL_BOOTSTRAP_NAMES = {
     "ee", "Map", "gv", "gil", "sal", "cl", "tl", "rl", "gm",
-    "palettes", "save_file", "__builtins__",
+    "palettes", "save_file", "load_upload", "list_uploads", "__builtins__",
 }
 
 
@@ -2604,11 +3006,17 @@ _BLOCKED_MODULES = frozenset({
     "code", "codeop", "compileall", "py_compile",
     # ── Introspection ──
     "gc", "inspect", "dis", "traceback",
+    # Name resolvers: see _BLOCKED_RESOLVER_NAMES.
+    "pydoc", "pkgutil",
     # ── Archives / serialization ──
     "zipfile", "tarfile", "gzip", "bz2", "lzma",
     "pickle", "shelve", "dbm", "sqlite3",
     # ── Misc ──
     "pty", "pipes", "webbrowser", "getpass",
+    # Browser automation: a browser it launches is a separate process, so
+    # its requests never pass the socket audit hook. geeViz prints report
+    # PDFs through playwright itself (outputLib.pdf, a trusted frame).
+    "playwright", "selenium", "pyppeteer",
 })
 # Note: ``io`` is NOT blocked. ``io.BytesIO`` / ``io.StringIO`` are
 # essential for the matplotlib → PIL → ``save_file`` flow and are pure
@@ -2679,6 +3087,115 @@ _UNPICKLING_CALLS = frozenset({
     "load_npz",         # scipy.sparse — unpickles object arrays
 })
 
+
+def _is_stdlib_json_loads(call: ast.Call, tree: ast.Module) -> bool:
+    """True for ``json.loads(...)`` where ``json`` is provably the stdlib.
+
+    ``json.loads`` parses text and cannot unpickle, but the name check
+    above refused it, so the agent could not parse a GeoJSON string and
+    retyped 23 neighborhood polygons as a Python literal instead (prod
+    session fca4b979, 2026-10-07). Exempt it only when this same block
+    does a top-level ``import json`` before the call and binds ``json``
+    nowhere else -- the namespace persists between calls, so a ``json``
+    left over from an earlier block proves nothing.
+    """
+    f = call.func
+    if not (isinstance(f, ast.Attribute) and f.attr == "loads"
+            and isinstance(f.value, ast.Name) and f.value.id == "json"):
+        return False
+    imported = any(
+        isinstance(s, ast.Import) and s.lineno < call.lineno
+        and any(a.name == "json" and a.asname in (None, "json")
+                for a in s.names)
+        for s in tree.body)
+    if not imported:
+        return False
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id == "json" and not isinstance(n.ctx, ast.Load):
+            return False
+        if (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                and n.value.id == "json" and not isinstance(n.ctx, ast.Load)):
+            return False  # json.loads = <something that unpickles>
+        if isinstance(n, ast.alias) and n.asname == "json" and n.name != "json":
+            return False
+        if isinstance(n, ast.ImportFrom) and any(
+                a.asname is None and a.name == "json" for a in n.names):
+            return False
+        if isinstance(n, ast.arg) and n.arg == "json":
+            return False
+        if (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                           ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
+                and getattr(n, "name", None) == "json"):
+            return False
+        if isinstance(n, ast.MatchMapping) and n.rest == "json":
+            return False
+        if isinstance(n, (ast.Global, ast.Nonlocal)) and "json" in n.names:
+            return False
+    return True
+
+
+#: The module-level esriLib drawing helpers. Called bare they draw on
+#: ``gv.Map`` -- the process-wide map -- not the per-session map that
+#: run_code exposes as ``Map`` and map_control exports. The layer is
+#: "added" (it even prints "Adding layer: ...") and never appears.
+_ESRI_DRAW_FUNCS = frozenset({
+    "addEsriFeatureService", "addEsriService", "addEsriMapService",
+    "addEsriImageService", "addEsriTileLayer",
+})
+
+
+def _esri_off_map_calls(code: str) -> list[str]:
+    """BLOCKED messages for esriLib draw calls that would miss ``Map``.
+
+    Prod session 8f659285 (2026-10-07): ``from geeViz.esriLib import
+    addEsriFeatureService`` then ``addEsriFeatureService(url, ...)`` --
+    the WFIGS perimeters printed "Adding layer" and were absent from the
+    exported map. ``Map.addEsriFeatureService(...)`` passes
+    ``target_map=self``; so does any call that passes ``target_map=``.
+    Only meaningful when the session map is not ``gv.Map``; the caller
+    decides that.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    funcs, mods = {}, set()  # local name -> esriLib name
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module == "geeViz.esriLib":
+            funcs.update((a.asname or a.name, a.name) for a in n.names
+                         if a.name in _ESRI_DRAW_FUNCS)
+        elif isinstance(n, ast.ImportFrom) and n.module == "geeViz":
+            mods.update(a.asname or a.name for a in n.names
+                        if a.name == "esriLib")
+        elif isinstance(n, ast.Import):
+            mods.update(a.asname for a in n.names
+                        if a.name == "geeViz.esriLib" and a.asname)
+    out = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        if isinstance(f, ast.Name) and f.id in funcs:
+            fn = funcs[f.id]
+        elif (isinstance(f, ast.Attribute) and f.attr in _ESRI_DRAW_FUNCS
+              and isinstance(f.value, ast.Name) and f.value.id in mods):
+            fn = f.attr
+        elif (isinstance(f, ast.Attribute) and f.attr in _ESRI_DRAW_FUNCS
+              and ast.unparse(f.value) == "geeViz.esriLib"):
+            fn = f.attr
+        else:
+            continue
+        if any(k.arg == "target_map" for k in n.keywords):
+            continue
+        out.append(
+            f"BLOCKED: esriLib {fn}() without target_map draws on a "
+            f"different map than this session's `Map`, so the layer never "
+            f"appears in the viewer or the export. Call "
+            f"Map.addLayer(url, viz, name) instead (where, maxFeatures "
+            f"and time go in viz), or Map.{fn}(...) with the same arguments."
+        )
+    return out
+
 #: Module names that must not be reachable as an ATTRIBUTE of something
 #: else. Any module that does ``import os`` at the top re-exports it:
 #: ``gil.os``, ``gv.os`` and ``cl.os`` are all the real os module, so the
@@ -2706,6 +3223,21 @@ _BLOCKED_MODULE_ATTRS = frozenset({
     "importlib", "marshal", "runpy", "zipimport", "builtins", "ctypes",
     "pickle", "shelve", "dbm", "sqlite3", "multiprocessing",
     "threading", "webbrowser", "getpass", "mmap",
+    "pydoc", "pkgutil",
+})
+
+#: Functions that turn a dotted string into the live object, which reaches
+#: any module already loaded without an import for the audit hook to see.
+#: Verified under --sandbox (2026-10-26): pkgutil.resolve_name('os').environ
+#: listed the server's 71 environment variables, API keys among them, and
+#: pydoc.locate('builtins.open') returned the real open. The modules are
+#: blocked too, but logging.config cannot be: the server has already
+#: loaded it, so ``import logging`` then ``logging.config._resolve('os')``
+#: needs no import of it. Its dictConfig/fileConfig resolve '()' factory
+#: strings the same way. Refused as attribute names and as imported names,
+#: and getattr() is blocked, so neither spelling has a way around.
+_BLOCKED_RESOLVER_NAMES = frozenset({
+    "locate", "resolve_name", "_resolve", "dictConfig", "fileConfig",
 })
 
 _BLOCKED_BUILTINS = frozenset({
@@ -2802,6 +3334,25 @@ def _make_safe_builtins() -> dict:
     return safe
 
 
+# Saved scripts (the agent's /scripts page) join the blocks of a chat into
+# one run: setup block 1 of 15, ..., main script. A limit that counts
+# across the whole code, like the .getInfo() cap, then trips on a script
+# whose every block passed it in the chat (script c1c51f24fdc3: 11 calls in
+# 15 blocks). run_saved_script marks such a run; it is not an MCP tool, so
+# the model cannot reach it. Checks on a single construct still apply.
+import contextvars as _contextvars
+_SAVED_SCRIPT_RUN = _contextvars.ContextVar("_SAVED_SCRIPT_RUN", default=False)
+
+
+async def run_saved_script(**kwargs):
+    """``run_code`` for a saved script assembled from several chat blocks."""
+    token = _SAVED_SCRIPT_RUN.set(True)
+    try:
+        return await run_code(**kwargs)
+    finally:
+        _SAVED_SCRIPT_RUN.reset(token)
+
+
 def _check_code_patterns(code: str) -> list[str]:
     """AST analysis: detect risky EE patterns AND blocked security patterns.
 
@@ -2823,8 +3374,8 @@ def _check_code_patterns(code: str) -> list[str]:
     # → try httpx → try pandas.read_json" thrash cycle when a bare
     # "blocked" message isn't enough of a nudge.
     _BLOCKED_MODULE_HINTS = {
-        "requests":   "HTTP libraries are unavailable in the sandbox. Use the domain wrapper: Map.addEsriFeatureService(url) (draw) or georest.restesri (search / metadata / query) for ArcGIS / AGOL / .arcgis.com URLs, edwLib for USFS EDW, sal.* for census/counties/parks, ee.FeatureCollection.runBigQuery(sql, geometryColumn='geom') for BigQuery. Do NOT retry with urllib / httpx / aiohttp / pandas.read_json — same block.",
-        "urllib":     "HTTP libraries are unavailable in the sandbox. See georest / Map.addEsri* / edwLib / sal / ee.FeatureCollection.runBigQuery. Trying a different HTTP library will not work — the block is intentional.",
+        "requests":   "HTTP libraries are unavailable in the sandbox. Use the domain wrapper: Map.addLayer(url) (draw) or georest.esri (search / metadata / query) for ArcGIS / AGOL / .arcgis.com URLs, edwLib for USFS EDW, sal.* for census/counties/parks, ee.FeatureCollection.runBigQuery(sql, geometryColumn='geom') for BigQuery. Do NOT retry with urllib / httpx / aiohttp / pandas.read_json: same block.",
+        "urllib":     "HTTP libraries are unavailable in the sandbox. See georest / Map.addLayer(url) / edwLib / sal / ee.FeatureCollection.runBigQuery. Trying a different HTTP library will not work: the block is intentional.",
         "httpx":      "HTTP libraries are unavailable in the sandbox. Use the domain wrapper for the data source (georest, edwLib, sal, ee.FeatureCollection.runBigQuery).",
         "aiohttp":    "HTTP libraries are unavailable in the sandbox. Use the domain wrapper for the data source (georest, edwLib, sal, ee.FeatureCollection.runBigQuery).",
         "os":         "os is blocked. Use save_file(path, bytes) for output, and let geeViz/EE handle any filesystem or environment access.",
@@ -2834,7 +3385,10 @@ def _check_code_patterns(code: str) -> list[str]:
         "pathlib":    "pathlib is blocked. Filesystem work goes through save_file / view_output; you don't need to build paths manually.",
         "inspect":    "inspect is blocked. To check a function's signature or whether it exists, call the MCP tool search_codebase(module='<lib>', name='<fn>') from the model layer — do NOT try to introspect via Python. Same for pydoc / dis / types.",
         "pydoc":      "pydoc is blocked. Use the MCP tool search_codebase(module='<lib>', name='<fn>') to look up functions and docstrings.",
+        "pkgutil":    "pkgutil is blocked. Import modules with a plain `import` statement; use search_codebase(module='<lib>') to list what a module has.",
         "dis":        "dis is blocked. Bytecode introspection isn't available in the sandbox — use search_codebase to read source.",
+        "tempfile":   "tempfile is blocked. For a Shapefile, KML or GeoPackage, save the data as GeoJSON with save_file('name.geojson', gdf.to_json()); the user picks Shapefile, KML or GeoPackage from that file's download button, converted on the server. Tell the user that; do not say the format is unavailable.",
+        "zipfile":    "zipfile is blocked. For a zipped Shapefile, save the data as GeoJSON with save_file('name.geojson', gdf.to_json()); the user picks Shapefile from that file's download button, converted on the server. Tell the user that; do not say the format is unavailable.",
         "importlib":  "importlib is blocked (dynamic import escape). All modules must be imported statically via a top-level `import` statement; if the module isn't in the allowed list, no runtime import path will unblock it.",
     }
     def _hint_for(name: str) -> str:
@@ -2889,6 +3443,22 @@ def _check_code_patterns(code: str) -> list[str]:
                     f"'{node.attr}' re-export it, so this is the same as "
                     f"importing it directly."
                 )
+            # String-to-object resolvers — see _BLOCKED_RESOLVER_NAMES.
+            if (isinstance(node, ast.Attribute)
+                    and node.attr in _BLOCKED_RESOLVER_NAMES):
+                warnings.append(
+                    f"BLOCKED: '.{node.attr}' looks an object up by name, "
+                    f"which reaches restricted modules. Import what you "
+                    f"need with a plain `import` statement."
+                )
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in _BLOCKED_RESOLVER_NAMES:
+                        warnings.append(
+                            f"BLOCKED: importing '{alias.name}' is not "
+                            f"allowed. It looks objects up by name, which "
+                            f"reaches restricted modules."
+                        )
 
         # --- Deserialization back doors (sandbox only) --------------
         # ``pickle`` is already blocked as a module, but several libraries
@@ -2916,7 +3486,8 @@ def _check_code_patterns(code: str) -> list[str]:
                 _fname = node.func.attr
             elif isinstance(node.func, ast.Name):
                 _fname = node.func.id
-            if _fname in _UNPICKLING_CALLS:
+            if (_fname in _UNPICKLING_CALLS
+                    and not _is_stdlib_json_loads(node, tree)):
                 warnings.append(
                     f"BLOCKED: '{_fname}()' deserializes pickled data, which "
                     f"executes arbitrary code. Load data with a format that "
@@ -2977,6 +3548,44 @@ def _check_code_patterns(code: str) -> list[str]:
                 "Consider adding .limit(N) or using .first().getInfo()."
             )
 
+    # --- Training accuracy reported as validation accuracy ---
+    # Classifier.confusionMatrix() scores the classifier on the samples it
+    # was trained on, and an answer called that "cross-validation accuracy"
+    # (daily review 2026-10-12). A note, not a block: it is a fine thing
+    # to look at, just not the number to report.
+    if any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+           and n.func.attr == "confusionMatrix" for n in ast.walk(tree)):
+        warnings.append(
+            "Note: classifier.confusionMatrix() is accuracy on the classifier's "
+            "own training samples, which overstates real accuracy. Do not "
+            "report it as validation or cross-validation accuracy. For an "
+            "honest figure, hold samples out (samples.randomColumn() split), "
+            "train on the rest, then held_out.classify(clf).errorMatrix(label, "
+            "'classification'). If you report the training figure, call it "
+            "training accuracy."
+        )
+
+    # --- EE performance: many separate .getInfo() calls in one block ---
+    # Each one is its own server round trip. The instructions say to batch
+    # them into one ee.Dictionary, and models still write five in a row
+    # (accuracy, kappa, matrix, producers, consumers: session b2dffb2c,
+    # 2026-10-09). Like the loop case, this is enforced, not suggested.
+    # Not for a saved script (run_saved_script): it joins every block of a
+    # chat into one run, and each block already passed this limit on its own.
+    _MAX_GETINFO = 3
+    _n_getinfo = sum(1 for n in ast.walk(tree)
+                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                     and n.func.attr == "getInfo")
+    if _n_getinfo > _MAX_GETINFO and not _SAVED_SCRIPT_RUN.get():
+        warnings.append(
+            f"BLOCKED: {_n_getinfo} separate .getInfo() calls in one block; each is "
+            f"its own server round trip (at most {_MAX_GETINFO} allowed). Put the "
+            "values in ONE ee.Dictionary and call .getInfo() once, e.g. "
+            "vals = ee.Dictionary({'acc': cm.accuracy(), 'kappa': cm.kappa(), "
+            "'matrix': cm.array(), 'bands': img.bandNames()}).getInfo(); then read "
+            "vals['acc'] etc. Fetch a value once and reuse the Python variable."
+        )
+
     # Deduplicate while preserving order
     seen: set[str] = set()
     unique: list[str] = []
@@ -2985,6 +3594,164 @@ def _check_code_patterns(code: str) -> list[str]:
             seen.add(w)
             unique.append(w)
     return unique
+
+
+# Values typed into code are not data from a tool: their source is whatever
+# they were copied from. A chart of 31 years of "FAOSTAT" vanilla
+# production was built from a table the model typed from memory, labeled
+# with the agency's name, and defended as FAOSTAT when the user asked
+# (session e4561fe2, 2026-10-22). The rule against writing numbers not seen
+# in tool output did not stop it: once typed into run_code, the numbers
+# were tool output. So run_code counts them and asks for their source.
+#
+# 20 sits just above setup code: across 4,586 earlier calls, everything
+# at or over it was a typed table (election results, storm tracks, FIA
+# estimates copied by hand; 17 calls), and everything under it was
+# study-area setup and chart settings.
+_TYPED_DATA_MIN = 20
+_TYPED_DATA_CONTAINERS = (ast.List, ast.Tuple, ast.Set, ast.Dict)
+
+
+def _typed_number(node):
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return (isinstance(node, ast.Constant) and not isinstance(node.value, bool)
+            and isinstance(node.value, (int, float)))
+
+
+def _typed_sequence(elts):
+    """A flat run like [1985, 1990, ..., 2025]: an index, not data."""
+    if len(elts) < 3 or not all(_typed_number(e) for e in elts):
+        return False
+    vals = [ast.literal_eval(e) for e in elts]
+    step = vals[1] - vals[0]
+    return step != 0 and all(b - a == step for a, b in zip(vals, vals[1:]))
+
+
+def _typed_count(node):
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and _typed_sequence(node.elts):
+        return 0
+    if _typed_number(node):
+        return 1
+    if isinstance(node, ast.Call):
+        # Arguments to a call are settings (a scale, percentiles), not a
+        # table. A table passed to a call is still found by the walk below.
+        return 0
+    return sum(_typed_count(c) for c in ast.iter_child_nodes(node))
+
+
+def _dotted_name(func):
+    parts = []
+    while isinstance(func, ast.Attribute):
+        parts.append(func.attr)
+        func = func.value
+    if isinstance(func, ast.Name):
+        parts.append(func.id)
+    return ".".join(reversed(parts))
+
+
+# A literal list or table counts toward the total when it holds at least
+# this many numbers. A table is often typed as one list per column
+# (madagascar = [...], indonesia = [...]: 5 lists of 11 values in a replay
+# of the vanilla chart), so the total is over every such list, while
+# settings (a min and max, a center, a few percentiles) stay out of it.
+_TYPED_TABLE_MIN = 5
+
+
+def _typed_data_values(code):
+    """How many numbers are typed into literal tables in ``code``.
+
+    Sums every outermost literal list, tuple, set or dict holding at least
+    ``_TYPED_TABLE_MIN`` numbers. Coordinates given to an ``ee.Geometry``
+    constructor are not counted: a hand-drawn shape is governed by the
+    sketch rule in the instructions.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return 0
+    total = 0
+
+    def walk(node, in_geometry, in_table):
+        nonlocal total
+        if isinstance(node, ast.Call):
+            # A table passed to a call is a table of its own.
+            in_table = False
+            if "Geometry" in _dotted_name(node.func):
+                in_geometry = True
+        if isinstance(node, _TYPED_DATA_CONTAINERS) and not in_geometry and not in_table:
+            n = _typed_count(node)
+            if n >= _TYPED_TABLE_MIN:
+                total += n
+            in_table = True
+        for c in ast.iter_child_nodes(node):
+            walk(c, in_geometry, in_table)
+
+    walk(tree, False, False)
+    return total
+
+
+def _typed_data_note(code):
+    n = _typed_data_values(code)
+    if n < _TYPED_DATA_MIN:
+        return ""
+    return (
+        f"NOTE: this code types {n} data values into a table; typed values "
+        "are not tool output. If they came from a tool result or web search "
+        "made before this code, or from the user, name that source in the "
+        "chart title and your answer. A search made after typing them does "
+        "not source them. If they came from your own memory, say so in the first "
+        "sentence, call them approximate in the chart title, and give no "
+        "dataset or agency name you did not retrieve them from."
+    )
+
+
+def _dedupe_new_outputs(new_files, files_before, output_dir, max_bytes=200 * 1024 * 1024):
+    """One output per distinct content among the files a run_code call wrote.
+
+    Returns ``None`` when nothing was duplicated, else ``(kept, note)``:
+    ``kept`` lists the files to show, ``note`` tells the model what was
+    left out and why. Of identical files, a NEW name is kept over one that
+    re-saved an earlier output's name; then the first written. The
+    duplicates stay on disk; they are only not shown again.
+    """
+    import hashlib
+    groups: dict = {}
+    for f in new_files:
+        p = os.path.join(output_dir, f)
+        try:
+            if os.path.getsize(p) > max_bytes:
+                groups.setdefault(("big", f), []).append(f)
+                continue
+            with open(p, "rb") as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            groups.setdefault(("err", f), []).append(f)
+            continue
+        groups.setdefault(("sha", digest), []).append(f)
+    dupes = {k: v for k, v in groups.items() if len(v) > 1}
+    if not dupes:
+        return None
+
+    def _rank(f):
+        p = os.path.join(output_dir, f)
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            mt = 0
+        return (f in files_before, mt, f)        # new names first, then oldest write
+
+    kept, skipped = [], []
+    for v in groups.values():
+        v = sorted(v, key=_rank)
+        kept.append(v[0])
+        skipped += [(s, v[0]) for s in v[1:]]
+    kept = sorted(kept)
+    note = ("Note: the same content was saved under more than one name; it is "
+            "shown once. " + "; ".join(f"{s} is identical to {k}" for s, k in skipped)
+            + ". Save each output once, under one name: saving over an earlier "
+            "output's name does not replace its preview, it adds another.")
+    return kept, note
 
 
 def _get_method_chain(node: ast.AST) -> list[str]:
@@ -3022,9 +3789,13 @@ def _save_and_clean_result(result_val):
 
     _EXT_MAP = {"image": ".png"}
 
-    def _clean(obj, depth=0):
-        if depth > 5:
-            return "<nested too deep>"
+    def _clean(obj, path=frozenset()):
+        # Nested values come back at any depth; only a container that
+        # holds itself would recurse forever.
+        if isinstance(obj, (dict, list, tuple)):
+            if id(obj) in path:
+                return "<contains itself>"
+            path = path | {id(obj)}
         if isinstance(obj, (bytes, bytearray)):
             # Save bytes to file, return path
             fname = f"output_{ts}_{id(obj) % 10000}.bin"
@@ -3041,8 +3812,6 @@ def _save_and_clean_result(result_val):
                 with open(fpath, "w", encoding="utf-8") as f:
                     f.write(obj)
                 return f"saved to {fpath}"
-            if len(obj) > 5000:
-                return obj[:200] + f"... <truncated, {len(obj)} chars>"
             return obj
         if isinstance(obj, dict):
             clean = {}
@@ -3061,30 +3830,24 @@ def _save_and_clean_result(result_val):
                         f.write(v)
                     clean[k] = f"saved to {fpath}"
                 else:
-                    clean[k] = _clean(v, depth + 1)
+                    clean[k] = _clean(v, path)
             return clean
         if isinstance(obj, (list, tuple)):
-            items = [_clean(x, depth + 1) for x in obj[:20]]
-            if len(obj) > 20:
-                items.append(f"... ({len(obj) - 20} more)")
-            return items
+            return [_clean(x, path) for x in obj]
         # Primitives (int, float, bool, None)
         try:
             json.dumps(obj)
             return obj
         except (TypeError, ValueError):
-            return repr(obj)[:500]
+            return repr(obj)
 
     cleaned = _clean(result_val)
 
-    # Final safety check — ensure it's JSON-serializable and not too big
     try:
-        s = json.dumps(cleaned)
-        if len(s) > 50000:
-            return "<result too large after cleaning>"
+        json.dumps(cleaned)
         return cleaned
     except (TypeError, ValueError):
-        return repr(cleaned)[:2000]
+        return repr(cleaned)
 
 
 class _StreamingStdout(io.StringIO):
@@ -3148,8 +3911,17 @@ _EE_ERROR_HINTS = [
     (
         "User memory limit exceeded",
         "HINT: EE compute too large. **DO NOT RETRY THE SAME EXPRESSION** "
-        "— it will fail every time at the same scale/AOI/time range. You "
-        "MUST change at least ONE of these on the next attempt: "
+        "— it will fail every time at the same scale/AOI/time range. "
+        "Change the COMPUTATION, not the data source: keep "
+        "gil.superSimpleGetS2 / getProcessedLandsatScenes, whose cloud "
+        "masking is not the cost, and never swap in the raw "
+        "COPERNICUS/S2_SR_HARMONIZED or LANDSAT collection with a "
+        "hand-written cloud mask (SCL, QA60, QA_PIXEL). If it failed while "
+        "SAMPLING or TRAINING (stratifiedSample / sample on a composite): "
+        "stratifiedSample the label image alone, then "
+        "composite.sampleRegions(collection=points, scale=..., tileScale=8) "
+        "to read the bands at those points only. Otherwise change at least "
+        "ONE of these on the next attempt: "
         "(a) coarsen scale (Sentinel-2 30m → MODIS 250m/1000m, Landsat 30m → 250-1000m), "
         "(b) restrict AOI (state → county, or tile the AOI), "
         "(c) reduce time range (multi-decade → single year or seasonal slice), "
@@ -3232,6 +4004,15 @@ _EE_ERROR_HINTS = [
         "pass with ee.FeatureCollection(list_of_features), or replace "
         ".filterBounds(big_fc) with ee.Geometry.BBox(...).",
     ),
+    (
+        "Please specify a non-zero error margin",
+        "HINT: The geometry is planar (ee.Geometry.BBox(...) always is, and "
+        "so is anything built with geodesic=False), and area / perimeter / "
+        "centroid / intersection / union on it need an error margin. Pass "
+        "one: geom.area(maxError=1), geom.centroid(maxError=1), "
+        "a.intersection(b, maxError=1). Or build the box with "
+        "ee.Geometry.Rectangle([w, s, e, n]), which is geodesic.",
+    ),
 ]
 
 
@@ -3250,6 +4031,122 @@ def _translate_ee_error(error_text: str) -> str:
         if needle in error_text:
             return f"{hint}\n\n--- original traceback below ---\n{error_text}"
     return error_text
+
+
+_NAME_ERROR_RE = _wl_re.compile(r"NameError: name '(\w+)' is not defined")
+
+
+def _names_a_block_assigns(code: str) -> list[str]:
+    """Names the block's own statements bind, in order of first binding.
+
+    Names local to a function, class, lambda or comprehension in the block
+    are left out: they were never going to exist after the block.
+    """
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, RecursionError):
+        return []
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def add(name):
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+
+    # A stack, not recursion: a refused block can nest deeper than the
+    # interpreter's recursion limit.
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            add(node.name)
+            continue
+        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                             ast.DictComp, ast.GeneratorExp)):
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            # A refused module is not something to assign again.
+            if (_SANDBOX_ENABLED and isinstance(node, ast.ImportFrom)
+                    and (node.module or "").split(".")[0] in _BLOCKED_MODULES):
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                if (_SANDBOX_ENABLED and isinstance(node, ast.Import)
+                        and alias.name.split(".")[0] in _BLOCKED_MODULES):
+                    continue
+                add(alias.asname or alias.name.split(".")[0])
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            add(node.id)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+            add(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            add(node.rest)
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+    return names
+
+
+def _refused_block_note(code: str, namespace: dict) -> str:
+    """Say that a refused block ran nothing, naming what it did not define.
+
+    After a refusal the model's next block used names the refused block
+    would have assigned, and failed with NameError (prod, 2026-10-27 and
+    28: four times in two sessions).
+    """
+    note = "Nothing in this block ran."
+    try:
+        names = _names_a_block_assigns(code)
+        missing = [n for n in names if n not in namespace]
+        earlier = [n for n in names if n in namespace]
+    except Exception:
+        return note
+    if missing:
+        note += (" Not defined: " + ", ".join(f"`{n}`" for n in missing)
+                 + ". Your next block must assign them itself, with the cause"
+                 " of the refusal fixed.")
+    if earlier:
+        note += (" Still holding values from an earlier block, not this one: "
+                 + ", ".join(f"`{n}`" for n in earlier) + ".")
+    return note
+
+
+def _lost_state_hint(error_text: str, sess: "_SessionState") -> str:
+    """Explain a NameError for a name no run_code call in this process bound.
+
+    Variables live in this process's memory. A deploy, an idle shutdown or
+    Cloud Run moving the session to another instance clears them between
+    turns, and the model, seeing a bare NameError for a variable it made
+    earlier, probes with globals() / dir() instead of re-creating it.
+    History reloaded by _recover_history does not count: it brings back the
+    code, not the variables.
+    """
+    m = _NAME_ERROR_RE.search(error_text or "")
+    if not m:
+        return error_text
+    name = m.group(1)
+    if name in _BLOCKED_BUILTINS:
+        # Not lost state: the sandbox leaves these builtins out, and
+        # saying a restart cleared them sent the model to re-create them
+        # (prod, 2026-10: globals 6 times, getattr 5).
+        return (f"HINT: '{name}' is a Python builtin that run_code does not "
+                f"provide. Do not look for a way around it: refer to your "
+                f"variables by name, use obj.attr instead of getattr, and use "
+                f"search_codebase or inspect_asset to look things up.\n\n"
+                f"--- original traceback below ---\n{error_text}")
+    if any(name in meta.get("names_bound", ()) for meta in sess.code_history_meta
+           if not meta.get("recovered")):
+        return error_text
+    hint = (
+        f"HINT: No call in this session's current Python state has defined "
+        f"'{name}'. If an earlier call did, its variables are gone: a server "
+        f"restart or a move to another server clears them between turns. "
+        f"Re-run the code that defined '{name}' (and anything it depends on) "
+        f"at the top of this call. Do not probe with globals() or dir(), "
+        f"and do not open files an earlier call saved: they may be gone too."
+    )
+    return f"{hint}\n\n--- original traceback below ---\n{error_text}"
 
 
 # ---------------------------------------------------------------------------
@@ -3284,6 +4181,9 @@ def _translate_ee_error(error_text: str) -> str:
 # bypassing this proxy via ``__getattr__``. Protocol bytes go to the real
 # stdout pipe, ``print()`` strings go to stderr — clean separation.
 # ---------------------------------------------------------------------------
+import contextvars as _cv_capture
+
+
 class _ThreadLocalStreamProxy:
     """Per-thread write router for sys.stdout / sys.stderr.
 
@@ -3299,6 +4199,14 @@ class _ThreadLocalStreamProxy:
         # on ``.buffer`` resolving to the original raw byte buffer.
         self._real = real_stream
         self._by_thread: dict[int, object] = {}
+        # This call's capture target (``capture_unregistered``); one per
+        # stream, so capturing stdout leaves stderr alone.
+        self._capture = _cv_capture.ContextVar("geeviz_mcp_capture_%x" % id(self), default=None)
+        # Captures currently open, by id. A thread inherits the capture of
+        # the thread that started it (see _thread_start_with_capture), but
+        # only while that capture is still open: a thread that outlives the
+        # call falls back to stderr instead of writing into a dead buffer.
+        self._open: set = set()
 
     def register(self, target) -> None:
         """Route the calling thread's writes to ``target`` until unregistered.
@@ -3314,10 +4222,46 @@ class _ThreadLocalStreamProxy:
         """Stop routing this thread's writes. Falls back to ``sys.__stderr__``."""
         self._by_thread.pop(threading.get_ident(), None)
 
+    @contextlib.contextmanager
+    def capture_unregistered(self, target):
+        """Route this CALL's unregistered writes to ``target`` for the block.
+
+        For tools that capture their own prints (``map_control``, exports).
+        Scoped to the call, not the process: the calling thread writes to
+        ``target``, and so does every thread it starts (a bare Thread or a
+        ThreadPoolExecutor worker: map validation prints auto-viz warnings
+        from pool threads) while the block is open. It used to be
+        process-wide, which was safe only while sync tools ran one at a
+        time on the event loop; with tools on worker threads, two sessions
+        exporting maps at once would each have captured the other's
+        output. Nests.
+        """
+        token = self._capture.set(target)
+        self._open.add(id(target))
+        try:
+            yield target
+        finally:
+            self._capture.reset(token)
+            self._open.discard(id(target))
+
+    def _unregistered_target(self):
+        """This thread's capture: its context's, else the one it inherited
+        from the thread that started it, if that is still open."""
+        target = self._capture.get()
+        if target is not None:
+            return target
+        inherited = getattr(threading.current_thread(), "_geeviz_captures", None)
+        if inherited:
+            target = inherited.get(id(self))
+            if target is not None and id(target) in self._open:
+                return target
+        return None
+
     def _resolve(self):
-        # Non-registered → stderr, NEVER the captured stdout (which would
-        # corrupt JSON-RPC).
-        return self._by_thread.get(threading.get_ident(), sys.__stderr__)
+        # Non-registered → this call's capture, else stderr; NEVER the
+        # captured stdout (which would corrupt JSON-RPC).
+        return self._by_thread.get(threading.get_ident(),
+                                   self._unregistered_target() or sys.__stderr__)
 
     def write(self, s):
         """Route ``s`` to this thread's registered sink (or ``sys.__stderr__``)."""
@@ -3350,6 +4294,178 @@ _TL_STDOUT = _ThreadLocalStreamProxy(sys.stdout)
 _TL_STDERR = _ThreadLocalStreamProxy(sys.stderr)
 sys.stdout = _TL_STDOUT
 sys.stderr = _TL_STDERR
+
+# A new thread starts with an empty context, so the capture a tool opened
+# would not reach the threads it starts. Record the starting thread's
+# capture on each new thread instead, the way a child inherits a parent's
+# stdout. Only the starting thread's own capture is passed on, never
+# another call's.
+_thread_start_original = threading.Thread.start
+
+
+def _thread_start_with_capture(self, *args, **kwargs):
+    try:
+        caps = {}
+        for proxy in (_TL_STDOUT, _TL_STDERR):
+            t = proxy._unregistered_target()
+            if t is not None:
+                caps[id(proxy)] = t
+        if caps:
+            self._geeviz_captures = caps
+    except Exception:
+        pass
+    return _thread_start_original(self, *args, **kwargs)
+
+
+if not getattr(threading.Thread.start, "_geeviz_capture_aware", False):
+    _thread_start_with_capture._geeviz_capture_aware = True
+    threading.Thread.start = _thread_start_with_capture
+
+
+# ---------------------------------------------------------------------------
+# What run_code returns, for the model.
+#
+# Measured on 45 days of prod calls (2026-10-26): 57% of what run_code
+# returned was the model's own code echoed back, and an error was mostly
+# Earth Engine and Google client frames. Nothing printed is cut; only a
+# repeat of something the model already has is referred to by name.
+# A saved script's run is read by a person and keeps the full form.
+# ---------------------------------------------------------------------------
+
+#: A string an error message repeats is referred to by name past this size.
+_ECHO_MIN_CHARS = 1000
+
+
+def _code_objects(code_obj):
+    """Every code object compiled from one block: the module and each
+    function or class body defined in it."""
+    out, todo = set(), [code_obj]
+    while todo:
+        c = todo.pop()
+        out.add(c)
+        todo.extend(k for k in c.co_consts if hasattr(k, "co_code"))
+    return out
+
+
+def _echoed_values(exc_chain):
+    """Long strings held by a frame of the traceback: {value: label}.
+
+    An exception message often repeats an argument whole: pd.read_json
+    given a GeoJSON string reported it as "File name too long", 2.8 MB
+    of it (prod, 2026-10). The value is the code's own input, so naming
+    where it came from loses nothing the model can act on."""
+    found = {}
+    for e in exc_chain:
+        for frame, _ in traceback.walk_tb(e.__traceback__):
+            co = frame.f_code
+            where = ("your code" if co.co_filename == "<mcp>" and co.co_name == "<module>"
+                     else f"{co.co_name}()")
+            for name, val in list(frame.f_locals.items()):
+                if isinstance(val, str) and len(val) >= _ECHO_MIN_CHARS and val not in found:
+                    found[val] = f"<the {len(val):,}-character value of {name} in {where}>"
+    return found
+
+
+def _user_error(exc, code, own_codes):
+    """What went wrong, for the model: every exception's message, each
+    line of its own code the error passed through, and the innermost
+    geeViz frame. Earth Engine, Google client and other library frames
+    are left out: the model cannot change them."""
+    chain, seen, e = [], set(), exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        chain.append(e)
+        e = e.__cause__ or (None if e.__suppress_context__ else e.__context__)
+    chain.reverse()  # root cause first, as Python prints it
+    src = code.splitlines()
+    final_msg = str(chain[-1]).strip()
+    out = []
+    for i, e in enumerate(chain):
+        part, geeviz_frame, saw_mcp = [], None, False
+        frames = list(traceback.walk_tb(e.__traceback__))
+        for frame, lineno in frames:
+            co = frame.f_code
+            if co.co_filename == "<mcp>":
+                saw_mcp = True
+                geeviz_frame = None  # only geeViz frames called from the model's code
+                # Every block compiles as "<mcp>"; only this block's
+                # line numbers index into this block's source.
+                where = "" if co.co_name == "<module>" else f" (in {co.co_name})"
+                if co in own_codes and 0 < lineno <= len(src):
+                    part.append(f"  line {lineno}{where}: {src[lineno - 1].strip()}")
+                else:
+                    part.append(f"  line {lineno} of {co.co_name}(), defined in an earlier call")
+            else:
+                p = co.co_filename.replace("\\", "/")
+                k = p.rfind("/geeViz/")
+                if k >= 0:
+                    geeviz_frame = (p[k + 1:], lineno, co.co_name)
+        if saw_mcp and geeviz_frame and frames[-1][0].f_code.co_filename != "<mcp>":
+            part.append(f"  in {geeviz_frame[0]}, line {geeviz_frame[1]}, in {geeviz_frame[2]}()")
+        msg = "".join(traceback.format_exception_only(type(e), e)).rstrip()
+        # A wrapped error repeats the one it became (HttpError, then
+        # EEException with the same text): say it once, at the end.
+        if i < len(chain) - 1 and final_msg and final_msg in msg:
+            if not part:
+                continue
+            msg = f"{type(e).__name__} (same message as below)"
+        if out:
+            out.append("The above exception was the direct cause of the following exception:"
+                       if e.__cause__ is not None else
+                       "During handling of the above exception, another exception occurred:")
+        out += part + [msg]
+    text = "\n".join(out)
+    for val, label in sorted(_echoed_values(chain).items(), key=lambda kv: -len(kv[0])):
+        for form in (repr(val), val):
+            text = text.replace(form, label)
+    return text
+
+
+#: print(ee_object) prints its JSON expression graph, not a value.
+_EE_GRAPH_RE = _wl_re.compile(
+    r'ee\.(\w+)\(\{\n  "(?:functionInvocationValue|constantValue|valueReference'
+    r'|arrayValue|dictionaryValue)".*?\n\}\)', _wl_re.S)
+
+#: A quoted string this long, printed again, is shown the first time only.
+_REPEAT_MIN_CHARS = 200
+_QUOTED_RE = _wl_re.compile(
+    r"'(?:[^'\\\n]|\\.){%d,}'|\"(?:[^\"\\\n]|\\.){%d,}\""
+    % (_REPEAT_MIN_CHARS, _REPEAT_MIN_CHARS))
+
+
+def _tidy_stdout(text):
+    """Printed output, for the model: an Earth Engine object not yet
+    computed says so instead of printing its expression graph, and a long
+    quoted string printed again (an image's getInfo() repeats one map
+    projection for every band) is shown the first time only."""
+    text = _EE_GRAPH_RE.sub(
+        lambda m: f"<ee.{m.group(1)}: not computed yet; print its .getInfo() to see the value>",
+        text)
+    counts = {}
+    for m in _QUOTED_RE.finditer(text):
+        counts[m.group(0)] = counts.get(m.group(0), 0) + 1
+    for s, n in counts.items():
+        if n > 1:
+            first = text.index(s) + len(s)
+            text = text[:first] + text[first:].replace(s, "<same as above>")
+    return text
+
+
+_BASE64_URI_RE = _wl_re.compile(r'data:(image|text)/[^;]+;base64,[A-Za-z0-9+/=]{100,}')
+
+
+def _stdout_for(raw, for_person):
+    """Printed output as returned: base64 data URIs (image bytes nobody
+    reads as text) are stripped, and for the model it is tidied."""
+    text = _BASE64_URI_RE.sub('<base64 data stripped>', raw)
+    return text if for_person else _tidy_stdout(text)
+
+
+def _drop_empty(payload, keep=()):
+    """A field with nothing in it says nothing: no "error": null on a
+    success, no empty stderr. ``keep`` fields stay even when empty."""
+    return {k: v for k, v in payload.items()
+            if k in keep or k == "success" or v not in (None, "")}
 
 
 @app.tool(annotations=_WRITE)
@@ -3387,7 +4503,12 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         ctx: MCP Context (auto-injected by FastMCP). Used for progress reporting.
 
     Returns:
-        JSON with keys: success (bool), stdout, stderr, result, error.
+        JSON with ``success`` (bool) and ``stdout``, plus each of
+        ``stderr``, ``result``, ``error`` and ``output_markdown`` (new
+        output files) that has something in it. A success also gives
+        ``script_path``, the file holding every block run so far. An error
+        gives each exception's message and the lines of your code it
+        passed through.
     """
     if reset:
         _reset_namespace(session_id)
@@ -3408,9 +4529,6 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         sess._breaker_acks += 1
         return json.dumps({
             "success": False,
-            "stdout": "",
-            "stderr": "",
-            "result": None,
             "error": (
                 "RESTRUCTURE_REQUIRED: you have made 15+ run_code calls in the last "
                 "90 seconds — this is the runaway-retry pattern. **STOP RETRYING THE "
@@ -3423,7 +4541,6 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
                 "(e) compute server-side with frequencyHistogram instead of FC×FC join. "
                 "Do NOT call run_code again until you have a fundamentally different plan."
             ),
-            "script_path": None,
         })
     sess._recent_call_ts.append(_now)
 
@@ -3439,7 +4556,8 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 for alias in node.names:
                     bound_name = alias.asname or alias.name.split(".")[-1]
-                    if bound_name in ("ee", "Map", "gv", "gil", "sal", "cl", "tl", "rl", "gm", "palettes", "save_file"):
+                    if bound_name in ("ee", "Map", "gv", "gil", "sal", "cl", "tl", "rl", "gm", "palettes", "save_file",
+                                      "load_upload", "list_uploads"):
                         skip = True
                         break
             if not skip:
@@ -3452,17 +4570,18 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
 
     # Static analysis: detect risky and blocked patterns before execution
     code_warnings = _check_code_patterns(code)
+    import geeViz.geeView as _gv_mod
+    if sess._map_ref is not _gv_mod.Map:
+        code_warnings += _esri_off_map_calls(code)
 
     # Refuse execution if any BLOCKED patterns were found
     blocked = [w for w in code_warnings if w.startswith("BLOCKED:")]
     if blocked:
+        # Said once: the same text in stderr as well doubled every refusal.
         return json.dumps({
             "success": False,
-            "stdout": "",
-            "stderr": "\n".join(blocked),
-            "result": None,
-            "error": "Code was blocked by security policy. " + " ".join(blocked),
-            "script_path": None,
+            "error": "Code was blocked by security policy. " + " ".join(blocked)
+                     + " " + _refused_block_note(code, getattr(sess, "namespace", {})),
         })
 
     # Set up stdout capture — streaming version appends to a file for polling
@@ -3502,6 +4621,23 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
     _ns_before_ids = _snapshot_namespace_ids(sess.namespace)
 
     _ns = sess.namespace  # capture for closure
+    # A saved script's run is read by a person on the scripts page, who
+    # gets the full traceback and output as printed.
+    _for_person = _SAVED_SCRIPT_RUN.get()
+
+    # Set by the exec thread as its last act, so the wait below wakes the
+    # moment the code finishes instead of on the next once-a-second poll
+    # (that poll cost every call ~0.5 s on average). The thread can still
+    # read as alive for a few microseconds after this is set, so "done"
+    # is judged by the event from here on, not by ``thread.is_alive()``.
+    _done_loop = asyncio.get_running_loop()
+    _done = asyncio.Event()
+
+    def _signal_done():
+        try:
+            _done_loop.call_soon_threadsafe(_done.set)
+        except RuntimeError:
+            pass  # loop already closed: nobody is waiting
 
     def _exec():
         global _audit_user_code_active
@@ -3512,20 +4648,33 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         # uncorrupted even with overlapping run_code calls.
         _TL_STDOUT.register(stdout_buf)
         _TL_STDERR.register(stderr_buf)
+        # numpy 2 keeps print options per context, so set them in the one
+        # the code runs in: arrays print whole, not elided past 1,000 values.
+        _ns["np"].set_printoptions(threshold=sys.maxsize)
+        own_codes = set()
         try:
             if _SANDBOX_ENABLED:
                 _audit_user_code_active = True
             tree = ast.parse(code)
             if tree.body and isinstance(tree.body[-1], ast.Expr):
                 if len(tree.body) > 1:
-                    mod = ast.Module(body=tree.body[:-1], type_ignores=[])
-                    exec(compile(mod, "<mcp>", "exec"), _ns)
-                expr = ast.Expression(body=tree.body[-1].value)
-                result_holder[0] = eval(compile(expr, "<mcp>", "eval"), _ns)
+                    mod = compile(ast.Module(body=tree.body[:-1], type_ignores=[]), "<mcp>", "exec")
+                    own_codes |= _code_objects(mod)
+                    exec(mod, _ns)
+                expr = compile(ast.Expression(body=tree.body[-1].value), "<mcp>", "eval")
+                own_codes |= _code_objects(expr)
+                result_holder[0] = eval(expr, _ns)
             else:
-                exec(compile(code, "<mcp>", "exec"), _ns)
-        except Exception:
+                mod = compile(code, "<mcp>", "exec")
+                own_codes |= _code_objects(mod)
+                exec(mod, _ns)
+        except Exception as e:
             error_holder[0] = traceback.format_exc()
+            if not _for_person:
+                try:
+                    error_holder[0] = _user_error(e, code, own_codes)
+                except Exception:
+                    pass  # the full traceback is never wrong
         finally:
             _audit_user_code_active = False
             _TL_STDOUT.unregister()
@@ -3539,7 +4688,16 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
     # workload tag, so run_code compute (the bulk of EE spend) was billed
     # to nobody. See geeViz.eeAuth.threadctx.
     from geeViz.eeAuth.threadctx import run_in_context as _ric
-    thread = threading.Thread(target=_ric(_exec), daemon=True)
+    def _exec_then_signal():
+        # Signal even if _exec dies before its own try (registering the
+        # buffers, numpy print options): a lost signal would leave the
+        # call waiting out the whole idle timeout.
+        try:
+            _exec()
+        finally:
+            _signal_done()
+
+    thread = threading.Thread(target=_ric(_exec_then_signal), daemon=True)
     thread.start()
 
     # Heartbeat loop: poll every 1s, timeout only after `timeout` seconds
@@ -3552,8 +4710,14 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
     next_report = report_interval
     last_stdout_len = 0
     last_stderr_len = 0
-    while thread.is_alive() and idle_time < timeout:
-        await asyncio.sleep(min(poll_interval, timeout - idle_time))
+    while not _done.is_set() and idle_time < timeout:
+        step = min(poll_interval, timeout - idle_time)
+        try:
+            await asyncio.wait_for(_done.wait(), step)
+        except asyncio.TimeoutError:
+            pass
+        if _done.is_set():
+            break
         elapsed += poll_interval
 
         # Check for new output activity
@@ -3566,7 +4730,7 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         else:
             idle_time += poll_interval
 
-        if thread.is_alive() and ctx and elapsed >= next_report:
+        if not _done.is_set() and ctx and elapsed >= next_report:
             next_report += report_interval
             try:
                 await ctx.report_progress(elapsed, timeout)
@@ -3597,7 +4761,7 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         warning_block = "\n".join(code_warnings) + "\n"
         stderr_val = warning_block + stderr_val
 
-    if thread.is_alive():
+    if not _done.is_set():
         timeout_hints = (
             f"Execution timed out after {int(idle_time)}s of inactivity ({int(elapsed)}s total). Common causes:\n"
             "- .getInfo() on a large ImageCollection -- use .limit(N) or inspect_asset with date/region filters\n"
@@ -3610,25 +4774,20 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
                 "\nHint: the call ran for over 60s with no output. If this was a .getInfo() call, "
                 "consider using inspect_asset with filters, or reduce scale/region size."
             )
-        return _scrub_json_response({
+        return _scrub_json_response(_drop_empty({
             "success": False,
-            "code": code,
-            "stdout": stdout_buf.getvalue(),
+            "stdout": _stdout_for(stdout_buf.getvalue(), _for_person),
             "stderr": stderr_val,
-            "result": None,
             "error": timeout_hints,
-        })
+        }))
 
     if error_holder[0]:
-        return _scrub_json_response({
+        return _scrub_json_response(_drop_empty({
             "success": False,
-            "code": code,
-            "stdout": stdout_buf.getvalue(),
+            "stdout": _stdout_for(stdout_buf.getvalue(), _for_person),
             "stderr": stderr_val,
-            "result": None,
-            "error": _translate_ee_error(error_holder[0]),
-            "script_path": None,
-        })
+            "error": _lost_state_hint(_translate_ee_error(error_holder[0]), sess),
+        }))
 
     # Success -- record in history AND record per-block metadata (Level 2
     # tracker). ``names_bound`` uses the runtime namespace diff — that's
@@ -3651,6 +4810,9 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         "parse_error": _block_ast["parse_error"],
         "succeeded": True,
     })
+    # Every block so far, rewritten each call. A client on the same
+    # machine (Claude Code, an IDE) can open it; save_session writes the
+    # cleaned version or a notebook.
     script_path = _save_history_to_file(sess)
 
     result_val = result_holder[0]
@@ -3672,6 +4834,14 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         if f not in _files_before or mt > _mtimes_before.get(f, 0):
             _new_files.append(f)
     _new_files = sorted(_new_files)
+    # The same bytes saved under two names in one call would show (and
+    # download) twice in the chat. Models do this believing a save over an
+    # earlier output's name replaces its preview; it does not, it adds one
+    # (session f3c49da1, 2026-10-09). Show each distinct file once,
+    # preferring a new name over re-saving an older one, and say so.
+    _dup_note = _dedupe_new_outputs(_new_files, _files_before, sess.output_dir)
+    if _dup_note:
+        _new_files = _dup_note[0]
     _IMG_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
     output_markdown = None
     if _new_files:
@@ -3703,32 +4873,133 @@ async def run_code(code: str, timeout: int = 120, reset: bool = False,
         _filtered_stderr.append(_line)
     stderr_val = "\n".join(_filtered_stderr).strip()
 
-    # Clean stdout — strip base64 data URIs and cap size
-    import re as _re
-    stdout_val = stdout_buf.getvalue()
-    stdout_val = _re.sub(
-        r'data:(image|text)/[^;]+;base64,[A-Za-z0-9+/=]{100,}',
-        '<base64 data stripped>',
-        stdout_val,
-    )
-    if len(stdout_val) > 50000:
-        stdout_val = stdout_val[:50000] + "\n... (truncated)"
+    stdout_val = _stdout_for(stdout_buf.getvalue(), _for_person)
+    if _dup_note:
+        stdout_val = (stdout_val.rstrip("\n") + "\n" if stdout_val else "") + _dup_note[1]
+    # The note is for the model; a saved script's output is read by a person.
+    _typed_note = "" if _SAVED_SCRIPT_RUN.get() else _typed_data_note(code)
+    if _typed_note:
+        stdout_val = (stdout_val.rstrip("\n") + "\n" if stdout_val else "") + _typed_note
 
-    return _scrub_json_response({
+    # The code is the model's own input (and in the call's arguments for
+    # the chat page), so it is not echoed back.
+    return _scrub_json_response(_drop_empty({
         "success": True,
-        "code": code,
         "stdout": stdout_val,
         "stderr": stderr_val,
         "result": result_str,
-        "error": None,
-        "script_path": script_path,
         "output_markdown": output_markdown,
-    })
+        "script_path": script_path,
+    }, keep=("stdout",)))
 
 
 # ---------------------------------------------------------------------------
 # Tool 2: inspect_asset
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# inspect_asset cache
+#
+# Metadata for a catalog dataset changes rarely, and the same few datasets
+# are looked up constantly (LCMS, Sentinel-2, Landsat, NAIP). An uncached
+# Sentinel-2 lookup takes ~10 s every time: its image count always runs
+# into the 10 s timeout. Results are kept in this process for 24 hours
+# (GEEVIZ_INSPECT_CACHE_TTL seconds). In memory only: a restart or a new
+# Cloud Run instance starts empty and fills again on first use.
+#
+# Who may share an entry: public catalog ids are the same for everyone,
+# so one entry serves every user. Anything that could be private (a
+# ``projects/...`` or ``users/...`` asset, a non-public BigQuery table) is
+# keyed by tenant and user too, so one user's private asset is never
+# served to another. A ``region_var`` result depends on that session's
+# variables and is never cached.
+# ---------------------------------------------------------------------------
+import collections as _ia_collections
+import time as _ia_time
+
+_INSPECT_CACHE_TTL = float(os.environ.get("GEEVIZ_INSPECT_CACHE_TTL", 24 * 3600))
+# A count that timed out is usually a stable fact about a huge collection,
+# but it can also be a slow moment: keep it a shorter while.
+_INSPECT_CACHE_TTL_PARTIAL = min(_INSPECT_CACHE_TTL, 3600.0)
+_INSPECT_CACHE_MAX = 2000
+_INSPECT_CACHE: "_ia_collections.OrderedDict" = _ia_collections.OrderedDict()
+_INSPECT_CACHE_LOCK = threading.Lock()
+
+
+def _inspect_is_public(asset_id: str) -> bool:
+    """True for ids that name the same public data for every caller."""
+    aid = (asset_id or "").strip()
+    if aid.startswith("projects/earthengine-public/"):
+        return True
+    if aid.startswith("bigquery-public-data."):
+        return True
+    if aid.startswith(("projects/", "users/")):
+        return False
+    if aid.count(".") >= 2 and "/" not in aid:  # some other BigQuery table
+        return False
+    return bool(aid)
+
+
+def _inspect_cache_key(asset_id, start_date, end_date, region_var, session_id):
+    """Cache key for one call, or None when it must not be cached."""
+    if region_var or not asset_id:
+        return None
+    if _inspect_is_public(asset_id):
+        who = ("*",)
+    else:
+        try:
+            from geeViz.eeAuth.client import CURRENT_USER_EMAIL, CURRENT_TENANT
+            user, tenant = CURRENT_USER_EMAIL.get() or "", CURRENT_TENANT.get() or ""
+        except Exception:
+            user, tenant = "", ""
+        # No identity (a local run): fall back to the session, which is
+        # never shared between people.
+        who = (tenant, user) if user else ("session", session_id or "")
+    return (asset_id.strip(), start_date or "", end_date or "") + who
+
+
+def _inspect_cache_ttl(out: str):
+    """How long to keep a result: None for errors, shorter for partial ones."""
+    try:
+        d = json.loads(out)
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    if any(k in d for k in ("error", "detail_error", "image_count_error")):
+        return None
+    if d.get("image_count") == "timeout (large collection)":
+        return _INSPECT_CACHE_TTL_PARTIAL
+    return _INSPECT_CACHE_TTL
+
+
+def _inspect_cache_get(key):
+    if key is None or _INSPECT_CACHE_TTL <= 0:
+        return None
+    with _INSPECT_CACHE_LOCK:
+        hit = _INSPECT_CACHE.get(key)
+        if hit is None:
+            return None
+        expires, out = hit
+        if _ia_time.monotonic() >= expires:
+            del _INSPECT_CACHE[key]
+            return None
+        _INSPECT_CACHE.move_to_end(key)
+        return out
+
+
+def _inspect_cache_put(key, out):
+    if key is None or _INSPECT_CACHE_TTL <= 0 or not isinstance(out, str):
+        return
+    ttl = _inspect_cache_ttl(out)
+    if not ttl:
+        return
+    with _INSPECT_CACHE_LOCK:
+        _INSPECT_CACHE[key] = (_ia_time.monotonic() + ttl, out)
+        _INSPECT_CACHE.move_to_end(key)
+        while len(_INSPECT_CACHE) > _INSPECT_CACHE_MAX:
+            _INSPECT_CACHE.popitem(last=False)
+
 
 @app.tool(annotations=_READ_ONLY_OPEN)
 def inspect_asset(
@@ -3766,6 +5037,17 @@ def inspect_asset(
         is set so the caller knows to use ``ee.FeatureCollection.loadBigQueryTable``
         (not ``ee.FeatureCollection``) when constructing the FC.
     """
+    key = _inspect_cache_key(asset_id, start_date, end_date, region_var, session_id)
+    hit = _inspect_cache_get(key)
+    if hit is not None:
+        return hit
+    out = _inspect_asset_uncached(asset_id, start_date, end_date, region_var, session_id)
+    _inspect_cache_put(key, out)
+    return out
+
+
+def _inspect_asset_uncached(asset_id, start_date, end_date, region_var, session_id):
+    """The lookup behind ``inspect_asset``, without the cache."""
     import concurrent.futures
     import datetime as _dt
 
@@ -4125,15 +5407,7 @@ def inspect_asset(
                 "They have been normalized to lists in this response. Use the values shown."
             )
 
-    # Cap response size to prevent token overflow
-    response = json.dumps(result)
-    if len(response) > 100000:
-        # Strip large fields to fit
-        for key in ("asset", "info", "bands"):
-            if key in result and len(json.dumps(result.get(key, ""))) > 20000:
-                result[key] = f"<truncated: {len(json.dumps(result[key]))} chars>"
-        response = json.dumps(result)
-    return response
+    return json.dumps(result)
 
 
 # ---------------------------------------------------------------------------
@@ -4211,6 +5485,8 @@ def _resolve_module(name, session_ns=None):
         "palettes":         "geePalettes",
         "wx":               "weather",
         "weatherlib":       "weather",
+        "fl":               "fireLib",
+        "firelib":          "fireLib",
         "forecast":         "weather",
     }
     # Strip a leading ``geeViz.`` before looking anything up.
@@ -4331,6 +5607,42 @@ def _looks_like_dataset_query(q: str) -> bool:
     if "/" in q_lower and len(q_lower) > 3:
         return True
     return any(kw in q_lower for kw in _DATASET_KEYWORDS)
+
+
+def _loaded_modules(ns):
+    """Modules in the REPL namespace (ee, pd, np, ...), each once."""
+    seen, mods = set(), []
+    for v in list(ns.values()):
+        if _inspect.ismodule(v) and id(v) not in seen:
+            seen.add(id(v))
+            mods.append(v)
+    return mods
+
+
+def _classes_with(mod_obj, attr):
+    """``(class name, attribute)`` for each public class in ``mod_obj``
+    that has ``attr``, sorted by class name."""
+    found = []
+    for cls_name in sorted(dir(mod_obj)):
+        if cls_name.startswith("_"):
+            continue
+        cls = getattr(mod_obj, cls_name, None)
+        if not isinstance(cls, type):
+            continue
+        obj = getattr(cls, attr, None)
+        if obj is not None:
+            found.append((cls_name, obj))
+    return found
+
+
+def _describe_method_match(matches, attr, module_name):
+    """Describe the first ``(class, method)`` match and name the rest, so
+    ``to_markdown`` answers with DataFrame's and says Series has one too."""
+    cls_name, obj = matches[0]
+    out = _describe_object(obj, name=f"{cls_name}.{attr}", module_name=module_name)
+    if len(matches) > 1:
+        out["also_on"] = [f"{c}.{attr}" for c, _ in matches[1:]]
+    return json.dumps(out)
 
 
 @app.tool(annotations=_READ_ONLY)
@@ -4468,6 +5780,20 @@ def search_codebase(query: str = "", name: str = "", module: str = "", session_i
                                         return json.dumps(_describe_object(obj, name=name, module_name=entry["fq"].rsplit(".", 1)[-1]))
                                     except AttributeError:
                                         pass
+                # ...or a class in a loaded module: "DataFrame.to_markdown"
+                # is pd.DataFrame.to_markdown.
+                for _m in _loaded_modules(ns):
+                    cls = getattr(_m, mod_name, None)
+                    if not isinstance(cls, type):
+                        continue
+                    try:
+                        obj = cls
+                        for p in attr_path.split("."):
+                            obj = getattr(obj, p)
+                    except AttributeError:
+                        continue
+                    return json.dumps(_describe_object(
+                        obj, name=name, module_name=_m.__name__.split(".")[0]))
 
         # If module specified, look there
         if module:
@@ -4498,6 +5824,12 @@ def search_codebase(query: str = "", name: str = "", module: str = "", session_i
                         name = f"mapper.{name}"
             if obj is not None:
                 return json.dumps(_describe_object(obj, name=name, module_name=module))
+            # A method on one of the module's classes: name="to_markdown",
+            # module="pd" is pd.DataFrame.to_markdown.
+            if "." not in name:
+                matches = _classes_with(mod_obj, name)
+                if matches:
+                    return _describe_method_match(matches, name, module)
             return json.dumps({"error": f"{name!r} not found in {module}."})
 
         # Bare name — check AST index first (no import needed if value was extracted)
@@ -4563,6 +5895,14 @@ def search_codebase(query: str = "", name: str = "", module: str = "", session_i
         # Check REPL namespace as last resort
         if name in ns:
             return json.dumps(_describe_object(ns[name], name=name, module_name="(REPL namespace)"))
+
+        # A method on a class in a loaded module: bare "to_markdown".
+        if "." not in name:
+            for _m in _loaded_modules(ns):
+                matches = _classes_with(_m, name)
+                if matches:
+                    return _describe_method_match(
+                        matches, name, _m.__name__.split(".")[0])
 
         return json.dumps({"error": f"{name!r} not found in any geeViz module or REPL namespace."})
 
@@ -4719,24 +6059,8 @@ def search_codebase(query: str = "", name: str = "", module: str = "", session_i
         # module-walk order — stable, so the same query always answers
         # the same way.
         results.sort(key=lambda r: r.get("_rank", RANK_BODY))
-        total = len(results)
-        # Whole-docstring matching makes a common word ("image", "band")
-        # match a great deal. Cap what comes back, and SAY the cap was
-        # hit rather than silently serving the top slice as if it were
-        # everything.
-        _CAP = 40
-        truncated = total > _CAP
-        results = results[:_CAP]
         for r in results:
             r.pop("_rank", None)
-        if truncated:
-            return json.dumps({
-                "query": query, "count": len(results), "total_matches": total,
-                "truncated": True,
-                "note": (f"{total} matches; showing the {_CAP} best. Narrow "
-                         f"the query, or use module=... to list one module."),
-                "results": results,
-            })
 
         # Empty result + dataset-shaped query → transparently forward to
         # search_datasets so the agent doesn't need a second tool call.
@@ -4824,8 +6148,8 @@ def map_control(action: str = "view", open_browser: bool = True, filename: str =
       fetching it returns fresh tile URLs for every layer so dashboards
       survive after EE map IDs expire. Handles all the same input
       types as ``addLayer`` (Image, ImageCollection, Geometry, Feature,
-      FeatureCollection) plus tile-URL layers added via
-      ``Map.addTileLayer``.
+      FeatureCollection) plus tile-URL layers (an XYZ URL given to
+      ``Map.addLayer``).
 
     Args:
         action: One of the values listed above.
@@ -4849,13 +6173,13 @@ def map_control(action: str = "view", open_browser: bool = True, filename: str =
             f.write("")
     except Exception:
         pass
-    # Redirect stdout to the streaming file for live polling by the frontend.
-    # Use _StreamingStdout (same as run_code) so print() calls appear in the UI.
+    # Capture this tool's prints in the streaming file for live polling by
+    # the frontend. Use _StreamingStdout (same as run_code) so print() calls
+    # appear in the UI. Thread-routed, not a sys.stdout swap: other
+    # sessions' run_code output must stay theirs.
     _mc_stdout = _StreamingStdout(sess.stdout_stream_file)
-    _mc_orig = sys.stdout
-    sys.stdout = _mc_stdout
 
-    try:
+    with _TL_STDOUT.capture_unregistered(_mc_stdout):
         result_json = _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout)
         # Inject captured stdout into the response so the frontend shows it
         stdout_text = _mc_stdout.getvalue().strip()
@@ -4867,8 +6191,20 @@ def map_control(action: str = "view", open_browser: bool = True, filename: str =
             except (json.JSONDecodeError, TypeError):
                 pass
         return result_json
-    finally:
-        sys.stdout = _mc_orig
+
+
+def _passed_summary(passed, n_layers, then):
+    """The line after layer validation. A layer that passed with warnings
+    (most often: no visible pixels in the view) is not a clean pass, and
+    "All N passed" let answers describe layers that showed nothing."""
+    warned = [l["name"] for l in passed if l.get("warnings")]
+    if not warned:
+        return f"All {n_layers} layer(s) passed. {then}"
+    return (f"{n_layers - len(warned)} of {n_layers} layer(s) passed cleanly; "
+            f"{len(warned)} passed WITH WARNINGS: {', '.join(warned)}. {then} "
+            f"Until you have checked those layers (map_control action='preview'), "
+            f"do not describe them as showing anything, and tell the user about "
+            f"the warning.")
 
 
 def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
@@ -4887,7 +6223,7 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
                 for w in l.get("warnings") or []:
                     print(f"    WARN: {w}")
             for l in failed:
-                print(f"  FAIL: {l['name']} — {l.get('error', 'unknown error')[:100]}")
+                print(f"  FAIL: {l['name']} — {l.get('error', 'unknown error')}")
             if failed:
                 print(f"Validation failed — {len(failed)} layer(s) have errors.")
                 return json.dumps({
@@ -4895,7 +6231,7 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
                                         "message": f"Map not opened — {len(failed)} layer(s) failed validation. Fix errors and retry.",
                     "layers": test_result["layers"],
                 })
-            print(f"All {n_layers} layer(s) passed validation.")
+            print(_passed_summary(passed, n_layers, "Opening map."))
         except Exception as exc:
             print(f"Validation error: {exc}")
             return json.dumps({
@@ -4926,7 +6262,7 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
 
         url_buf = io.StringIO()
         try:
-            with contextlib.redirect_stdout(url_buf):
+            with _TL_STDOUT.capture_unregistered(url_buf):
                 Map.view(open_browser=open_browser, open_iframe=False)
         except Exception as exc:
             return json.dumps({"error": str(exc)})
@@ -4950,6 +6286,8 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
                     break
         layer_count = len(Map.idDictList) if hasattr(Map, "idDictList") else 0
         print(f"Map opened with {layer_count} layer(s).")
+        if url:
+            _note_shown_map(sess, Map, "Map", _map_file_of(url))
         return json.dumps({
             "url": url,
             "layer_count": layer_count,
@@ -5078,15 +6416,16 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
                     if "Vector" in lt or "vector" in lt:
                         desc_parts.append("vector")
                     if lt == "tileMapService":
-                        # Includes Map.addTileLayer + esriLib.addEsri{Map,Image}Service
-                        # (cached tile path). Show the tile source so the user knows
+                        # An XYZ URL given to Map.addLayer (Map.addTileLayer), or a
+                        # cached ArcGIS service fetched in Python (token / original
+                        # skin). Show the tile source so the user knows
                         # it's an external XYZ layer, not an EE image.
                         _tpl = idDict.get("_tile_url_template", "")
                         _host = _tpl.split("/")[2] if "://" in _tpl else _tpl[:40]
                         desc_parts.append(f"tile ({_host})")
                     if lt == "dynamicMapService":
-                        # Map.addDynamicMapService (also the esriLib fallback for
-                        # dynamic MapServers like FEMA NFHL). Uses per-viewport
+                        # Map.addDynamicMapService (also esriLib's path for a dynamic
+                        # MapServer like FEMA NFHL fetched in Python). Uses per-viewport
                         # ArcGIS /export?f=image — cartography preserved from source.
                         _bu = idDict.get("_dyn_base_url_1", "")
                         _host = _bu.split("/")[2] if "://" in _bu else _bu[:40]
@@ -5130,7 +6469,7 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
                 for w in l.get("warnings") or []:
                     print(f"    WARN: {w}")
             for l in failed:
-                print(f"  FAIL: {l['name']} — {l.get('error', 'unknown error')[:100]}")
+                print(f"  FAIL: {l['name']} — {l.get('error', 'unknown error')}")
             if failed:
                 print(f"Validation failed — {len(failed)} layer(s) have errors.")
                 return json.dumps({
@@ -5138,7 +6477,7 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
                     "message": f"Map not exported — {len(failed)} layer(s) failed validation. Fix errors and retry.",
                     "layers": test_result["layers"],
                 })
-            print(f"All {n_layers} layer(s) passed. Exporting map...")
+            print(_passed_summary(passed, n_layers, "Exporting map..."))
         except Exception as exc:
             print(f"Validation error: {exc}")
             return json.dumps({
@@ -5174,6 +6513,7 @@ def _map_control_inner(Map, act, sess, open_browser, filename, _mc_stdout):
             return json.dumps({"error": str(exc)})
         layer_count = len(Map.idDictList) if hasattr(Map, "idDictList") else 0
         print(f"Map exported with {layer_count} layer(s) to {os.path.basename(written_path)}.")
+        _note_shown_map(sess, Map, _map_display_name(written_path), _map_file_of(written_path))
         return json.dumps({
             "path": written_path,
             "layer_count": layer_count,
@@ -5387,6 +6727,30 @@ _NAMESPACE_BUILTINS = {"ee", "Map", "gv", "gil"}
 
 
 @app.tool(annotations=_READ_ONLY_OPEN)
+def load_skill(name: str) -> str:
+    """Load a skill: the tested workflow for one kind of request.
+
+    The instructions list every skill in one line (its name and when to
+    use it). Before working on a request a skill covers, load it and
+    follow it: it names the one or two calls that do the job, with their
+    signatures, so they need no lookup.
+
+    Args:
+        name: The skill's name, as listed (for example "fire").
+
+    Returns:
+        The skill's instructions (markdown), or an error naming the
+        skills there are.
+    """
+    from geeViz import skills as _skills
+
+    try:
+        return _skills.load_skill(name)
+    except KeyError as e:
+        return json.dumps({"error": str(e).strip("'\"")})
+
+
+@app.tool(annotations=_READ_ONLY_OPEN)
 def env_info(action: str = "version", session_id: str = None) -> str:
     """Get environment information: versions, REPL namespace, or project details.
 
@@ -5432,8 +6796,6 @@ def env_info(action: str = "version", session_id: str = None) -> str:
                     break
             try:
                 r = repr(obj)
-                if len(r) > 2000:
-                    r = r[:2000] + "..."
             except Exception:
                 r = "(repr failed)"
             entries.append({"name": name, "type": type_name, "repr": r})
@@ -5458,7 +6820,7 @@ def env_info(action: str = "version", session_id: str = None) -> str:
                 assets = assets_response.get("assets", [])
                 result["root_assets"] = [
                     {"id": a.get("id") or a.get("name", ""), "type": a.get("type", "UNKNOWN")}
-                    for a in assets[:500]
+                    for a in assets
                 ]
                 result["root_asset_count"] = len(assets)
             except Exception as exc:
@@ -5538,7 +6900,10 @@ def view_output(filename: str, session_id: str = None):
 
     import io
     from PIL import Image as _PILImage
-    max_dim = 256  # Aggressive — LLM doesn't need pixel-perfect, just a recognizable preview
+    # Gemini charges an image about 1,200 tokens whatever its size, and at
+    # 256 px it misread a chart: the dark-green Trees line at 34% came
+    # back as 0.5%. At 512 px and up every line read right (2026-10).
+    max_dim = 1024
 
     def _shrink_to_jpeg(pil_img):
         """Downscale and convert to JPEG bytes for minimal context cost."""
@@ -5672,7 +7037,7 @@ def export_image(
 
     stdout_buf = io.StringIO()
     try:
-        with contextlib.redirect_stdout(stdout_buf):
+        with _TL_STDOUT.capture_unregistered(stdout_buf):
             # In sandbox mode, create task but don't start it
             _start = not _SANDBOX_ENABLED
 
@@ -6188,6 +7553,12 @@ def search_datasets(query: str, source: str = "all", max_results: int = 50) -> s
                 # Community catalog fields
                 result_entry["thematic_group"] = entry.get("thematic_group", "")
                 result_entry["docs"] = entry.get("docs", "")
+                # The catalog lists these, but they are shared only with
+                # its sponsors: reading one fails with "Asset not found".
+                if "insiders only" in result_entry["thematic_group"].lower():
+                    result_entry["access"] = (
+                        "insiders only: not public, so it cannot be read "
+                        "from this session. Do not offer it as available.")
 
             scored.append((score, result_entry))
 
@@ -6297,7 +7668,7 @@ def manage_asset(
             return json.dumps({"error": f"Invalid folder_type: {folder_type!r}. Use 'Folder' or 'ImageCollection'."})
         stdout_buf = io.StringIO()
         try:
-            with contextlib.redirect_stdout(stdout_buf):
+            with _TL_STDOUT.capture_unregistered(stdout_buf):
                 if folder_type == "ImageCollection":
                     aml.create_image_collection(folder_path)
                 else:
@@ -6311,7 +7682,7 @@ def manage_asset(
         writers_list = [w.strip() for w in writers.split(",") if w.strip()] if writers else []
         stdout_buf = io.StringIO()
         try:
-            with contextlib.redirect_stdout(stdout_buf):
+            with _TL_STDOUT.capture_unregistered(stdout_buf):
                 aml.updateACL(asset_id, writers=writers_list, all_users_can_read=all_users_can_read, readers=readers_list)
         except Exception as exc:
             return json.dumps({"error": f"ACL update failed: {exc}", "stdout": stdout_buf.getvalue()})
@@ -6453,7 +7824,8 @@ def search_fia(query: str = "", kind: str = "attributes",
 
 @app.tool(annotations=_READ_ONLY)
 def fia_estimate(wc: int, snum: int, rselected: str = "",
-                 cselected: str = "", max_results: int = 60) -> str:
+                 cselected: str = "", str_filter: str = "",
+                 max_results: int = 60) -> str:
     """Run an FIA estimate. Returns values WITH their sampling error.
 
     Get ``wc``, ``snum`` and the grouping strings from ``search_fia``
@@ -6474,12 +7846,30 @@ def fia_estimate(wc: int, snum: int, rselected: str = "",
     built from correct data when the truth is 15,748 +/- 54.9% from four
     plots.
 
+    **A total over several rows comes from FIA, not from arithmetic.**
+    Rows of one evaluation can share sampling strata, so their errors
+    need not be independent, and percentages cannot be added: combining
+    row standard errors yourself can give a wrong SE for the combined
+    area. To estimate a region made of several rows (units, counties,
+    owners), restrict the query to them with ``str_filter`` and report
+    the ``Total`` row's estimate and ``se_pct`` (leave ``rselected``
+    empty to get only that row). The Total row carries the same
+    ``unreliable`` flag as any other.
+
     Args:
         wc: Evaluation group from ``search_fia(kind="evaluations")``.
         snum: Attribute number from ``search_fia(kind="attributes")``.
         rselected: Row grouping — exact ``label`` from ``search_fia``.
         cselected: Column grouping. Optional; cross-tabulating thins the
             plot count per cell fast, so expect more flagged rows.
+        str_filter: SQL-style filter restricting the estimate to a
+            domain, e.g. ``"plot.unitcd in (0, 1, 2)"``. Qualify columns
+            with the full table name (``plot.``, ``cond.``, ``tree.``);
+            the short aliases in ``db_column`` (``P.``, ``C.``) fail
+            upstream with an uninformative SQL error. Filter on the
+            stored code, not the row label: labels can prefix the state
+            code (a ``Unit code`` row labeled ``4100 ...`` is
+            ``plot.unitcd = 0``).
         max_results: Cap on rows returned.
 
     Returns:
@@ -6493,11 +7883,17 @@ def fia_estimate(wc: int, snum: int, rselected: str = "",
 
     try:
         df = _fs.estimate(wc=wc, snum=snum, rselected=rselected,
-                          cselected=cselected)
+                          cselected=cselected, str_filter=str_filter)
     except Exception as exc:
         # Validation errors name the fix; upstream errors say it is not
         # the caller's fault. Both are more useful than a raw traceback.
-        return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+        err = {"error": f"{type(exc).__name__}: {exc}"}
+        if str_filter and "no data" in str(exc).lower():
+            # Here it usually is the caller's fault: a filter matching no
+            # plots, most often a row label's code used as the stored one.
+            err["hint"] = ("str_filter may have matched no plots. Check its "
+                           "values are the stored codes, not the row labels.")
+        return json.dumps(err)
 
     rows = df.to_dict("records") if hasattr(df, "to_dict") else list(df)
     n_bad = sum(1 for r in rows if r.get("unreliable"))
@@ -6518,7 +7914,7 @@ def fia_estimate(wc: int, snum: int, rselected: str = "",
 def lcms_summary(product: str = "Land_Cover", state: str = "",
                  county: str = "", region: str = "", forest: str = "",
                  district: str = "", year: int = 0,
-                 max_results: int = 80) -> str:
+                 max_results: int = 0) -> str:
     """LCMS land cover / land use / change areas for a named area.
 
     Wall-to-wall 30 m maps, 1985-2025. Complements FIA: LCMS answers
@@ -6535,12 +7931,15 @@ def lcms_summary(product: str = "Land_Cover", state: str = "",
         state: State name. Required alongside ``county``.
         county: County name.
         region, forest, district: Forest Service units. ``district``
-            requires ``forest``.
+            requires ``forest``. Short names work: ``"Tonto"`` and
+            ``"Cave Creek"`` are sent as ``"Tonto National Forest"`` and
+            ``"Cave Creek Ranger District"`` when the API wants those.
         year: A single year, or 0 for the full 1985-2025 series.
-        max_results: Cap on rows returned.
+        max_results: 0 (the default) returns every row.
 
     Returns:
-        JSON rows of ``year``, ``class_name``, ``acres``, ``hectares``.
+        JSON rows of ``year``, ``class_name``, ``acres``, ``hectares``,
+        plus the ``forest`` and ``district`` names the API answered to.
 
     Note:
         Do not equate these areas with FIA area estimates. One is a
@@ -6553,21 +7952,36 @@ def lcms_summary(product: str = "Land_Cover", state: str = "",
     except Exception as exc:
         return json.dumps({"error": f"fsInsights unavailable: {exc}"})
 
-    try:
-        df = _fs.lcms_summary(product, state=state, county=county,
-                              region=region, forest=forest,
-                              district=district,
-                              year=(year or None))
-    except Exception as exc:
-        return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+    # The API knows a unit only by its full name and answers a short one
+    # with "Invalid Summary Area", so try the usual suffixes after the
+    # names as given.
+    def _forms(name, suffixes):
+        return [name] + [name + s for s in suffixes
+                         if name and not name.lower().endswith(s.lower())]
 
-    rows = df.to_dict("records") if hasattr(df, "to_dict") else list(df)
-    return json.dumps({
-        "product": product,
-        "count": len(rows),
-        "rows": rows[:max_results],
-        "truncated": len(rows) > max_results,
-    }, default=str)
+    first_exc = None
+    for f in _forms(forest, (" National Forest", " National Forests")):
+        for d in _forms(district, (" Ranger District",)):
+            try:
+                df = _fs.lcms_summary(product, state=state, county=county,
+                                      region=region, forest=f, district=d,
+                                      year=(year or None))
+            except Exception as exc:
+                if "Invalid Summary Area" not in str(exc):
+                    return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+                first_exc = first_exc or exc
+                continue
+            rows = df.to_dict("records") if hasattr(df, "to_dict") else list(df)
+            shown = rows[:max_results] if max_results > 0 else rows
+            return json.dumps({
+                "product": product,
+                "forest": f,
+                "district": d,
+                "count": len(rows),
+                "rows": shown,
+                "truncated": len(shown) < len(rows),
+            }, default=str)
+    return json.dumps({"error": f"{type(first_exc).__name__}: {first_exc}"})
 
 
 # Entry point
